@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "niri_session_restore",
+  "project_id": "ffa1477e-a1ec-44a7-b30f-62dad0aa4a74"
+}
