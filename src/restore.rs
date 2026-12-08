@@ -62,6 +62,12 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
 
     let mut saved = snap.windows.clone();
     saved.sort_by_key(sort_key);
+    let mut app_counts: HashMap<String, usize> = HashMap::new();
+    for state in &saved {
+        if let Some(app_id) = &state.app_id {
+            *app_counts.entry(app_id.clone()).or_default() += 1;
+        }
+    }
 
     let mut claimed: HashSet<u64> = HashSet::new();
     let mut entries: Vec<Entry> = Vec::new();
@@ -80,8 +86,19 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             ));
             continue;
         }
+        let duplicated_app = state
+            .app_id
+            .as_ref()
+            .is_some_and(|app_id| app_counts.get(app_id).copied().unwrap_or(0) > 1);
 
-        match pick_existing(&cur_windows, &claimed, &state, false, &initial_ids) {
+        match pick_existing_with(
+            &cur_windows,
+            &claimed,
+            &state,
+            false,
+            &initial_ids,
+            duplicated_app,
+        ) {
             Pick::Match(id) => {
                 claimed.insert(id);
                 entries.push(Entry { saved: state, id });
@@ -165,7 +182,18 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             let mut late: HashSet<u64> = HashSet::new();
 
             for state in std::mem::take(&mut pending) {
-                match pick_existing(&windows, &claimed, &state, true, &initial_ids) {
+                let duplicated_app = state
+                    .app_id
+                    .as_ref()
+                    .is_some_and(|app_id| app_counts.get(app_id).copied().unwrap_or(0) > 1);
+                match pick_existing_with(
+                    &windows,
+                    &claimed,
+                    &state,
+                    true,
+                    &initial_ids,
+                    duplicated_app,
+                ) {
                     Pick::Match(id) => {
                         if opts.verbose {
                             println!("late window {} for {}", id, describe(&state));
@@ -978,12 +1006,31 @@ fn group_columns<'a>(tiled: &[&'a Entry]) -> Vec<(usize, Vec<&'a Entry>)> {
     columns
 }
 
+#[cfg(test)]
 fn pick_existing(
     windows: &[Window],
     claimed: &HashSet<u64>,
     saved: &WinState,
     allow_title_only: bool,
     initial_ids: &HashSet<u64>,
+) -> Pick {
+    pick_existing_with(
+        windows,
+        claimed,
+        saved,
+        allow_title_only,
+        initial_ids,
+        false,
+    )
+}
+
+fn pick_existing_with(
+    windows: &[Window],
+    claimed: &HashSet<u64>,
+    saved: &WinState,
+    allow_title_only: bool,
+    initial_ids: &HashSet<u64>,
+    duplicated_app: bool,
 ) -> Pick {
     if saved.app_id.is_none() {
         // Without an app_id only a unique title identifies a window; never pick the first one.
@@ -1031,6 +1078,24 @@ fn pick_existing(
             _ => Pick::Ambiguous,
         };
     }
+
+    let candidates: Vec<&Window> = if duplicated_app {
+        // Several snapshot windows share this app_id, so app_id + layout alone cannot
+        // identify one safely. Require an exact title match; otherwise report ambiguity.
+        let Some(title) = saved.title.as_deref() else {
+            return Pick::Ambiguous;
+        };
+        let matches: Vec<&Window> = candidates
+            .into_iter()
+            .filter(|window| window.title.as_deref() == Some(title))
+            .collect();
+        if matches.is_empty() {
+            return Pick::Ambiguous;
+        }
+        matches
+    } else {
+        candidates
+    };
 
     let saved_floating = matches!(saved.placement, Placement::Floating { .. });
 
@@ -1537,5 +1602,33 @@ mod tests {
             assert!(mapped_name(&map, "A").is_none());
             assert!(mapped_name(&map, "B").is_none());
         }
+    }
+
+    #[test]
+    fn duplicate_app_with_different_title_is_ambiguous() {
+        let windows = [window(68, Some("kitty"), "herdr")];
+        let pick = pick_existing_with(
+            &windows,
+            &HashSet::new(),
+            &saved(Some("kitty"), "term"),
+            false,
+            &HashSet::new(),
+            true,
+        );
+        assert!(matches!(pick, Pick::Ambiguous));
+    }
+
+    #[test]
+    fn duplicate_app_with_matching_title_still_matches() {
+        let windows = [window(7, Some("kitty"), "term")];
+        let pick = pick_existing_with(
+            &windows,
+            &HashSet::new(),
+            &saved(Some("kitty"), "term"),
+            false,
+            &HashSet::new(),
+            true,
+        );
+        assert!(matches!(pick, Pick::Match(7)));
     }
 }

@@ -1806,3 +1806,27 @@ fn startup_wm_class_dedupes_duplicate_desktop_ids_by_xdg_priority() {
         "lower-priority duplicate ID won: {actions:?}"
     );
 }
+
+#[test]
+fn duplicate_app_foreign_title_is_not_moved() {
+    let dir = tmpdir("duplicate-app-foreign");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![window(68, "kitty", "herdr", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_tiled("kitty", "term", 1, 1, 800, 600),
+            saved_tiled("kitty", "term", 2, 1, 800, 600),
+        ]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("ambiguous"), "stderr: {}", text(&out.stderr));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("id: Some(68)")),
+        "foreign Herdr window was touched: {actions:?}"
+    );
+}
