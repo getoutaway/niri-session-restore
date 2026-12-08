@@ -58,6 +58,7 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
     let out_map = build_output_map(&snap.outputs, &cur_outputs);
 
     let cur_windows = niri.windows()?;
+    let cur_workspaces = niri.workspaces()?;
     let initial_ids: HashSet<u64> = cur_windows.iter().map(|w| w.id).collect();
 
     let mut saved = snap.windows.clone();
@@ -90,6 +91,29 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             .app_id
             .as_ref()
             .is_some_and(|app_id| app_counts.get(app_id).copied().unwrap_or(0) > 1);
+        if duplicated_app {
+            match pick_existing_at_target(
+                &cur_windows,
+                &claimed,
+                &state,
+                &cur_workspaces,
+                &out_map,
+            ) {
+                Pick::Match(id) => {
+                    claimed.insert(id);
+                    entries.push(Entry { saved: state, id });
+                    continue;
+                }
+                Pick::Ambiguous => {
+                    missing.push(format!(
+                        "ambiguous window match on saved workspace for {}",
+                        describe(&state)
+                    ));
+                    continue;
+                }
+                Pick::None => {}
+            }
+        }
 
         match pick_existing_with(
             &cur_windows,
@@ -1098,6 +1122,78 @@ fn group_columns<'a>(tiled: &[&'a Entry]) -> Vec<(usize, Vec<&'a Entry>)> {
         }
     }
     columns
+}
+
+/// For duplicate app ids, accept a pre-existing window only when it uniquely matches the
+/// saved target workspace and placement. This keeps a repeated restore idempotent without
+/// guessing between identical windows.
+fn pick_existing_at_target(
+    windows: &[Window],
+    claimed: &HashSet<u64>,
+    saved: &WinState,
+    workspaces: &[Workspace],
+    out_map: &OutputMap,
+) -> Pick {
+    let Some(title) = saved.title.as_deref() else {
+        return if windows
+            .iter()
+            .any(|window| !claimed.contains(&window.id) && app_matches(window, saved))
+        {
+            Pick::Ambiguous
+        } else {
+            Pick::None
+        };
+    };
+    let candidates: Vec<&Window> = windows
+        .iter()
+        .filter(|window| {
+            !claimed.contains(&window.id)
+                && app_matches(window, saved)
+                && window.title.as_deref() == Some(title)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Pick::None;
+    }
+    let Some(target_workspace) = expected_workspace(&saved.workspace, workspaces, out_map) else {
+        return Pick::Ambiguous;
+    };
+    let exact: Vec<&Window> = candidates
+        .into_iter()
+        .filter(|window| {
+            window.workspace_id == Some(target_workspace) && placement_matches(window, saved)
+        })
+        .collect();
+    match exact.len() {
+        1 => Pick::Match(exact[0].id),
+        _ => Pick::Ambiguous,
+    }
+}
+
+fn placement_matches(window: &Window, saved: &WinState) -> bool {
+    match saved.placement {
+        Placement::Tiled { col, tile, .. } => {
+            !window.is_floating && window.layout.pos_in_scrolling_layout == Some((col, tile))
+        }
+        Placement::Floating {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            if !window.is_floating {
+                return false;
+            }
+            let (w, h) = window.layout.window_size;
+            let Some((px, py)) = window.layout.tile_pos_in_workspace_view else {
+                return false;
+            };
+            (px - x).abs() <= 2.0
+                && (py - y).abs() <= 2.0
+                && (w - width).abs() <= 1
+                && (h - height).abs() <= 1
+        }
+    }
 }
 
 #[cfg(test)]

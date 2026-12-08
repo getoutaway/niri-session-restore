@@ -2019,3 +2019,86 @@ fn cold_start_second_identical_window_arrives_after_first_poll() {
         "second window was not assigned after the next poll: {actions:?}"
     );
 }
+
+#[test]
+fn preplaced_duplicate_windows_are_idempotent() {
+    let dir = tmpdir("duplicate-idempotent");
+    let mut live = fake();
+    live.workspaces = vec![
+        workspace_on(1, 1, "main", "eDP-1"),
+        workspace_on(2, 2, "other", "eDP-1"),
+    ];
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "~", 1, 1, 1, 800, 600),
+        window(8, "kitty", "~", 2, 1, 1, 800, 600),
+    ]);
+    let socket = start_fake(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_window(
+                Some("kitty"),
+                "~",
+                json!({"Name": {"name": "main", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+            saved_window(
+                Some("kitty"),
+                "~",
+                json!({"Name": {"name": "other", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+        ]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--dry-run", "--no-hooks"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("ambiguous"),
+        "idempotent dry-run reported ambiguity: {}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn duplicate_windows_still_ambiguous_when_targets_collide() {
+    let dir = tmpdir("duplicate-collide");
+    let mut live = fake();
+    live.workspaces = vec![workspace_on(1, 1, "main", "eDP-1")];
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "~", 1, 1, 1, 800, 600),
+        window(8, "kitty", "~", 1, 1, 1, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_window(
+                Some("kitty"),
+                "~",
+                json!({"Name": {"name": "main", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+            saved_window(
+                Some("kitty"),
+                "~",
+                json!({"Name": {"name": "main", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+        ]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--dry-run", "--no-hooks"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("ambiguous"), "stderr: {}", text(&out.stderr));
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("id: Some(7)")
+                || action.contains("id: Some(8)")),
+        "colliding duplicates were moved"
+    );
+}
