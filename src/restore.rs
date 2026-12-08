@@ -194,6 +194,7 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             let mut duplicate_groups: Vec<((String, Option<String>, bool), Vec<WinState>)> =
                 Vec::new();
             let mut remaining: Vec<WinState> = Vec::new();
+            let mut incomplete_duplicates: Vec<WinState> = Vec::new();
             for state in std::mem::take(&mut pending) {
                 let duplicated_app = state
                     .app_id
@@ -244,7 +245,7 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
                             id: window.id,
                         });
                     }
-                } else if !candidates.is_empty() {
+                } else if candidates.len() > group.len() {
                     for state in &group {
                         missing.push(format!(
                             "ambiguous late window set for {} ({} new candidates for {} saved)",
@@ -254,7 +255,9 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
                         ));
                     }
                 } else {
-                    remaining.extend(group);
+                    // One or more of the identical windows has not appeared yet. Keep the
+                    // whole set pending; never place a partial group.
+                    incomplete_duplicates.extend(group);
                 }
             }
 
@@ -286,6 +289,7 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
                     Pick::None => still_open.push(state),
                 }
             }
+            still_open.extend(incomplete_duplicates);
             pending = still_open;
 
             if !late.is_empty() {
@@ -298,11 +302,23 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
         }
 
         for state in &pending {
-            missing.push(format!(
-                "no window appeared for {} within {}s (left where the app opened it)",
-                describe(state),
-                opts.timeout.as_secs()
-            ));
+            let duplicated_app = state
+                .app_id
+                .as_ref()
+                .is_some_and(|app_id| app_counts.get(app_id).copied().unwrap_or(0) > 1);
+            if duplicated_app {
+                missing.push(format!(
+                    "ambiguous late window set for {}: incomplete set within {}s",
+                    describe(state),
+                    opts.timeout.as_secs()
+                ));
+            } else {
+                missing.push(format!(
+                    "no window appeared for {} within {}s (left where the app opened it)",
+                    describe(state),
+                    opts.timeout.as_secs()
+                ));
+            }
         }
     }
 

@@ -31,6 +31,10 @@ struct Fake {
     actions: Mutex<Vec<String>>,
     /// Windows appended to the live list on the first accepted SpawnSh.
     spawn_windows: Mutex<Vec<Window>>,
+    /// Windows appended after the first Windows read following a spawn.
+    delayed_windows: Mutex<Vec<Window>>,
+    spawned: Mutex<bool>,
+    reads_since_spawn: Mutex<usize>,
 }
 
 fn window(id: u64, app: &str, title: &str, ws: u64, col: usize, tile: usize, w: i32, h: i32) -> Window {
@@ -155,6 +159,15 @@ fn start_fake_shared(dir: &Path, fake: Fake) -> (PathBuf, Arc<Fake>) {
                         if served.hide_after.is_some_and(|after| read > after) {
                             windows.retain(|w| !served.hidden.contains(&w.id));
                         }
+                        if *served.spawned.lock().unwrap() {
+                            let mut since = served.reads_since_spawn.lock().unwrap();
+                            *since += 1;
+                            if *since == 1 {
+                                let delayed =
+                                    std::mem::take(&mut *served.delayed_windows.lock().unwrap());
+                                served.windows.lock().unwrap().extend(delayed);
+                            }
+                        }
                         Ok(Response::Windows(windows))
                     }
                     Request::Action(action) => {
@@ -163,6 +176,8 @@ fn start_fake_shared(dir: &Path, fake: Fake) -> (PathBuf, Arc<Fake>) {
                         if label.contains("SpawnSh") {
                             let spawned = std::mem::take(&mut *served.spawn_windows.lock().unwrap());
                             served.windows.lock().unwrap().extend(spawned);
+                            *served.spawned.lock().unwrap() = true;
+                            *served.reads_since_spawn.lock().unwrap() = 0;
                         }
                         if served.reject.iter().any(|hit| label.contains(hit)) {
                             Err(format!("rejected for test: {label}"))
@@ -1918,7 +1933,7 @@ fn cold_start_incomplete_duplicate_set_is_ambiguous() {
         &dir,
         &socket,
         &snapshot,
-        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
     );
     assert!(!out.status.success());
     assert!(
@@ -1968,5 +1983,39 @@ fn cold_start_extra_duplicate_candidates_are_ambiguous() {
     assert!(
         !actions.iter().any(|action| action.contains("FocusWindow")),
         "extra set was still moved: {actions:?}"
+    );
+}
+
+#[test]
+fn cold_start_second_identical_window_arrives_after_first_poll() {
+    let dir = tmpdir("cold-start-staggered");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    live.spawn_windows = Mutex::new(vec![window(89, "kitty", "~", 1, 1, 1, 800, 600)]);
+    live.delayed_windows = Mutex::new(vec![window(90, "kitty", "~", 1, 2, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_tiled("kitty", "~", 1, 1, 800, 600),
+            saved_tiled("kitty", "~", 2, 1, 800, 600),
+        ]),
+    );
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("id: Some(89)")),
+        "first window was not assigned: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action.contains("id: Some(90)")),
+        "second window was not assigned after the next poll: {actions:?}"
     );
 }
