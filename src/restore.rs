@@ -60,21 +60,22 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             missing.push(format!("no launch command for {}", describe(&state)));
             continue;
         };
+        let label = describe(&state);
 
         if opts.dry_run {
-            println!("would spawn: {command}");
+            println!("would spawn: {label}");
             planned_spawns += 1;
             continue;
         }
 
         if opts.verbose {
-            println!("spawn: {command}");
+            println!("spawn: {label}");
         }
         if let Err(err) = niri
             .action(Action::SpawnSh {
                 command: command.clone(),
             })
-            .with_context(|| format!("spawn failed: {command}"))
+            .with_context(|| format!("spawn failed: {label}"))
         {
             eprintln!("warning: {err:#}");
             continue;

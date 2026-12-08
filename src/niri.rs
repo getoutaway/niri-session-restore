@@ -29,7 +29,11 @@ impl Niri {
     }
 
     pub fn action(&mut self, action: Action) -> Result<()> {
-        let label = format!("{action:?}");
+        let label = match &action {
+            // The command line may contain secrets; never keep it for diagnostics.
+            Action::SpawnSh { .. } => "SpawnSh".to_string(),
+            _ => format!("{action:?}"),
+        };
         let result = self
             .send(Request::Action(action))
             .and_then(|response| match response {

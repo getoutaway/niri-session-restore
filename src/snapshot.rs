@@ -30,6 +30,8 @@ pub struct OutputInfo {
     pub name: String,
     pub make: String,
     pub model: String,
+    /// Exact serial, when the compositor reports it: make/model alone can collide
+    /// between identical monitors.
     pub serial: Option<String>,
     pub width: u32,
     pub height: u32,
@@ -67,15 +69,18 @@ pub enum Placement {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct WinState {
     pub app_id: Option<String>,
+    /// Needed to tell apart several windows of the same app_id during restore.
     pub title: Option<String>,
+    /// Opt-in only (`save --include-context`): full argv. Empty by default.
     pub cmdline: Vec<String>,
+    /// Opt-in only (`save --include-context`): working directory. None by default.
     pub cwd: Option<String>,
     pub workspace: WsRef,
     pub placement: Placement,
     pub focused: bool,
 }
 
-pub fn capture(niri: &mut Niri) -> Result<Snapshot> {
+pub fn capture(niri: &mut Niri, include_context: bool) -> Result<Snapshot> {
     let outputs = niri.outputs()?;
     let workspaces = niri.workspaces()?;
     let windows = niri.windows()?;
@@ -97,7 +102,7 @@ pub fn capture(niri: &mut Niri) -> Result<Snapshot> {
 
     let mut states = Vec::with_capacity(windows.len());
     for window in &windows {
-        states.push(capture_window(window, &ws_by_id));
+        states.push(capture_window(window, &ws_by_id, include_context));
     }
 
     Ok(Snapshot {
@@ -108,7 +113,7 @@ pub fn capture(niri: &mut Niri) -> Result<Snapshot> {
     })
 }
 
-fn capture_window(window: &Window, ws_by_id: &HashMap<u64, &Workspace>) -> WinState {
+fn capture_window(window: &Window, ws_by_id: &HashMap<u64, &Workspace>, include_context: bool) -> WinState {
     let workspace = window
         .workspace_id
         .and_then(|id| ws_by_id.get(&id).copied())
@@ -136,9 +141,13 @@ fn capture_window(window: &Window, ws_by_id: &HashMap<u64, &Workspace>) -> WinSt
         }
     };
 
-    let (cmdline, cwd) = match window.pid {
-        Some(pid) => (util::proc_cmdline(pid), util::proc_cwd(pid)),
-        None => (Vec::new(), None),
+    let (cmdline, cwd) = if include_context {
+        match window.pid {
+            Some(pid) => (util::proc_cmdline(pid), util::proc_cwd(pid)),
+            None => (Vec::new(), None),
+        }
+    } else {
+        (Vec::new(), None)
     };
 
     WinState {

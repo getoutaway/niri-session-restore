@@ -60,9 +60,7 @@ pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Resul
     }
 
     if dry_run {
-        for job in jobs {
-            println!("would run post-hook in background: {job}");
-        }
+        println!("would run {} post-hook(s) in background", jobs.len());
         return Ok(());
     }
 
@@ -78,7 +76,8 @@ pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Resul
         }
     };
 
-    for job in jobs {
+    for (index, job) in jobs.iter().enumerate() {
+        let number = index + 1;
         let (stdout, stderr) = match &log_file {
             Some(file) => match (file.try_clone(), file.try_clone()) {
                 (Ok(out), Ok(err)) => (Stdio::from(out), Stdio::from(err)),
@@ -100,8 +99,8 @@ pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Resul
             .stdout(stdout)
             .stderr(stderr)
             .status()
-            .with_context(|| format!("cannot start post-hook: {job}"))?;
-        println!("post-hook started in background: {job}");
+            .with_context(|| format!("cannot start post-hook #{number}"))?;
+        println!("post-hook #{number} started in background");
     }
     println!("hook log: {}", log.display());
 
@@ -166,11 +165,8 @@ fn open_log(path: &Path, private_dir: bool) -> Result<File> {
 pub fn describe_sources() -> String {
     let script = script_path();
     if is_runnable(&script) {
-        format!("{} (+ --post-hook)", script.display())
+        "configured script (+ --post-hook)".to_string()
     } else {
-        format!(
-            "none (create {} or pass --post-hook)",
-            script.display()
-        )
+        "none (create post-restore.sh or pass --post-hook)".to_string()
     }
 }

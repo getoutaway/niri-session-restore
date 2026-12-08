@@ -34,6 +34,9 @@ enum Command {
         /// Snapshot path (default: $XDG_STATE_HOME/niri-session-restore/session.json).
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Also save full command lines and working directories (they may contain secrets).
+        #[arg(long)]
+        include_context: bool,
     },
     /// Restore a saved layout: spawn missing apps, then move/resize/order windows.
     Restore {
@@ -80,11 +83,11 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Save { file } => {
+        Command::Save { file, include_context } => {
             let private_dir = file.is_none();
             let path = file.unwrap_or_else(snapshot::default_state_path);
             let mut niri = niri::Niri::connect()?;
-            let snap = snapshot::capture(&mut niri)?;
+            let snap = snapshot::capture(&mut niri, include_context)?;
             snapshot::save_to(&snap, &path, private_dir)?;
             let tiled = snap
                 .windows

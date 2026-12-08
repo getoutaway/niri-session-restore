@@ -28,6 +28,7 @@ struct Fake {
     hide_after: Option<usize>,
     hidden: Vec<u64>,
     reads: Mutex<usize>,
+    actions: Mutex<Vec<String>>,
 }
 
 fn window(id: u64, app: &str, title: &str, ws: u64, col: usize, tile: usize, w: i32, h: i32) -> Window {
@@ -88,6 +89,10 @@ fn output() -> NiriOutput {
 }
 
 fn start_fake(dir: &Path, fake: Fake) -> PathBuf {
+    start_fake_shared(dir, fake).0
+}
+
+fn start_fake_shared(dir: &Path, fake: Fake) -> (PathBuf, Arc<Fake>) {
     let socket = dir.join("niri.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let fake = Arc::new(fake);
@@ -119,6 +124,7 @@ fn start_fake(dir: &Path, fake: Fake) -> PathBuf {
                     }
                     Request::Action(action) => {
                         let label = format!("{action:?}");
+                        served.actions.lock().unwrap().push(label.clone());
                         if served.reject.iter().any(|hit| label.contains(hit)) {
                             Err(format!("rejected for test: {label}"))
                         } else {
@@ -133,7 +139,7 @@ fn start_fake(dir: &Path, fake: Fake) -> PathBuf {
             }
         }
     });
-    socket
+    (socket, fake)
 }
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -200,6 +206,17 @@ fn run_restore(dir: &Path, socket: &Path, snapshot: &Path, extra: &[&str]) -> Ou
         command.arg(arg);
     }
     command.output().unwrap()
+}
+
+fn run_save(dir: &Path, socket: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_niri-session-restore"))
+        .arg("save")
+        .args(args)
+        .env("NIRI_SOCKET", socket)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .output()
+        .unwrap()
 }
 
 fn hooks_args(dir: &Path, marker: &Path) -> Vec<String> {
@@ -618,4 +635,105 @@ fn save_tmp_symlink_and_hardlink_are_not_followed() {
     assert_eq!(mode(&hardlink_victim), 0o644);
     let saved: Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
     assert_eq!(saved["version"], 1);
+}
+
+#[test]
+fn save_default_omits_argv_and_cwd_until_include_context() {
+    let marker = "NSR_SYNTHETIC_ARG_MARKER";
+    let dir = tmpdir("save-privacy");
+    let cwd = dir.join(marker);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut helper = Command::new("python3")
+        .arg("-c")
+        .arg("import time; time.sleep(30)")
+        .arg(marker)
+        .current_dir(&cwd)
+        .spawn()
+        .unwrap();
+    let live = fake();
+    live.windows.lock().unwrap()[0].pid = Some(helper.id() as i32);
+    let socket = start_fake(&dir, live);
+    let snapshot = dir.join("session.json");
+    let path = snapshot.to_str().unwrap();
+
+    let out = run_save(&dir, &socket, &["--file", path]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let raw = std::fs::read_to_string(&snapshot).unwrap();
+    assert!(!raw.contains(marker), "default snapshot leaked argv/cwd");
+    let saved: Value = serde_json::from_slice(raw.as_bytes()).unwrap();
+    assert_eq!(saved["windows"][0]["cmdline"], json!([]));
+    assert_eq!(saved["windows"][0]["cwd"], Value::Null);
+
+    let out = run_save(&dir, &socket, &["--file", path, "--include-context"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let raw = std::fs::read_to_string(&snapshot).unwrap();
+    assert!(raw.contains(marker), "explicit context save must include argv/cwd");
+    let saved: Value = serde_json::from_slice(raw.as_bytes()).unwrap();
+    assert!(saved["windows"][0]["cmdline"].to_string().contains(marker));
+    assert!(saved["windows"][0]["cwd"].as_str().unwrap().contains(marker));
+
+    let _ = helper.kill();
+    let _ = helper.wait();
+}
+
+#[test]
+fn diagnostics_hide_argv_cwd_and_hook_text() {
+    let marker = "NSR_SYNTHETIC_SECRET_MARKER";
+    let dir = tmpdir("privacy-output");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let socket = start_fake(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([{
+        "app_id": "private-app",
+        "title": "private window",
+        "cmdline": ["/bin/true", marker],
+        "cwd": format!("/tmp/{marker}"),
+        "workspace": {"Name": {"name": "main", "output": "eDP-1"}},
+        "placement": {"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}},
+        "focused": true
+    }]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--dry-run"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(!text(&out.stdout).contains(marker), "dry-run leaked argv/cwd");
+    assert!(!text(&out.stderr).contains(marker), "dry-run stderr leaked argv/cwd");
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--verbose", "--timeout", "0"]);
+    assert!(!out.status.success(), "spawn attempt without a window must fail");
+    assert!(!text(&out.stdout).contains(marker), "verbose leaked argv/cwd");
+    assert!(!text(&out.stderr).contains(marker), "error output leaked argv/cwd");
+
+    let dir = tmpdir("privacy-hook");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let hook = format!("echo {marker}");
+    let out = run_restore(&dir, &socket, &snapshot, &["--post-hook", hook.as_str()]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(!text(&out.stdout).contains(marker), "hook text leaked to stdout");
+    assert!(!text(&out.stderr).contains(marker), "hook text leaked to stderr");
+}
+
+#[test]
+fn legacy_snapshot_with_cmdline_still_spawns() {
+    let dir = tmpdir("legacy-cmdline");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, fake_state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([{
+        "app_id": "legacy-app",
+        "title": "legacy",
+        "cmdline": ["/bin/true", "legacy-marker"],
+        "cwd": null,
+        "workspace": {"Name": {"name": "main", "output": "eDP-1"}},
+        "placement": {"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}},
+        "focused": true
+    }]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success(), "no window appeared, so restore must fail");
+    let actions = fake_state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("SpawnSh")),
+        "legacy cmdline was not used for spawn: {actions:?}"
+    );
 }
