@@ -5,13 +5,9 @@
 #   chmod +x ~/.config/niri-session-restore/post-restore.sh
 #
 
-#   %wheel ALL=(ALL) NOPASSWD: /usr/bin/wg-quick up *, /usr/bin/wg-quick down *
-sudo -n wg-quick up wg0 &
-sudo -n wg-quick up wg1 &
+printf 'niri-session-restore: layout restored at %s\n' "$(date -Is)"
 
-# systemctl start wg-quick@wg0 &
-# systemctl start wg-quick@wg1 &
+# systemctl --user start my-session.service &
 
-# systemctl --user start hypridle.service &
 
 wait
