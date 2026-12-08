@@ -1,9 +1,14 @@
 //! Session snapshot model: capture, (de)serialize, state file paths.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use niri_ipc::{Output, Window, Workspace};
 use serde::{Deserialize, Serialize};
 
@@ -181,16 +186,77 @@ pub fn default_state_path() -> PathBuf {
     state_dir().join("session.json")
 }
 
-pub fn save_to(snapshot: &Snapshot, path: &PathBuf) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+/// Create `parent`, and tighten it to 0700 only when it is the app's own directory.
+/// Shared ancestors (`$XDG_STATE_HOME`, a custom `--file` parent) are never chmodded.
+///
+/// Parent directories are trusted: a symlink or another user's write access inside them
+/// can redirect the chmod/rename, so keep state and config roots private to the user.
+pub(crate) fn ensure_parent(parent: &Path, private: bool) -> Result<()> {
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("cannot create {}", parent.display()))?;
+    if private {
+        std::fs::set_permissions(parent, Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot secure {}", parent.display()))?;
     }
+    Ok(())
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_path(path: &Path, seq: u64) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(path.file_name().unwrap_or_else(|| OsStr::new("session.json")));
+    name.push(format!(".tmp-{}-{seq}", std::process::id()));
+    path.with_file_name(name)
+}
+
+pub fn save_to(snapshot: &Snapshot, path: &Path, private_dir: bool) -> Result<()> {
+    ensure_parent(
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+        private_dir,
+    )?;
     let json = serde_json::to_string_pretty(snapshot)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("cannot replace {}", path.display()))?;
+    write_new(path, json.as_bytes())
+}
+
+/// Write a private temporary file next to `path`, then rename it over the target.
+/// The unique name and `create_new` keep concurrent writers and planted symlinks out;
+/// the target is replaced only after the whole file is written.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = tmp_path(path, seq);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("cannot create temporary file {}", tmp.display()))
+            }
+        }
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err(anyhow!(
+            "cannot create a unique temporary file next to {}",
+            path.display()
+        ));
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("cannot write snapshot {}", path.display()));
+    }
     Ok(())
 }
 
@@ -200,4 +266,116 @@ pub fn load_from(path: &PathBuf) -> Result<Snapshot> {
     let snapshot: Snapshot =
         serde_json::from_str(&text).with_context(|| format!("invalid snapshot {}", path.display()))?;
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nsr-snapshot-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn snapshot(created_at: u64) -> Snapshot {
+        Snapshot {
+            version: SNAPSHOT_VERSION,
+            created_at,
+            outputs: Vec::new(),
+            windows: Vec::new(),
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn save_creates_private_file_and_app_dir() {
+        let root = temp("private");
+        let app = root.join("niri-session-restore");
+        let path = app.join("session.json");
+
+        save_to(&snapshot(1), &path, true).unwrap();
+
+        assert_eq!(mode(&app), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(load_from(&path).unwrap().created_at, 1);
+    }
+
+    #[test]
+    fn custom_parent_mode_is_unchanged() {
+        let shared = temp("shared");
+        std::fs::set_permissions(&shared, Permissions::from_mode(0o755)).unwrap();
+        let path = shared.join("snapshot.json");
+
+        save_to(&snapshot(1), &path, false).unwrap();
+
+        assert_eq!(mode(&shared), 0o755);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn existing_snapshot_is_replaced_with_private_file() {
+        let dir = temp("replace");
+        let path = dir.join("session.json");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+
+        save_to(&snapshot(2), &path, true).unwrap();
+
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(load_from(&path).unwrap().created_at, 2);
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_whole_snapshot() {
+        let dir = temp("concurrent");
+        let path = Arc::new(dir.join("session.json"));
+        let mut threads = Vec::new();
+        for created_at in 0..8 {
+            let path = path.clone();
+            threads.push(std::thread::spawn(move || {
+                save_to(&snapshot(created_at), &path, true)
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+
+        let saved = load_from(&path).unwrap();
+        assert!(saved.created_at < 8);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn failed_write_keeps_previous_snapshot() {
+        let dir = temp("failure");
+        let path = dir.join("session.json");
+        save_to(&snapshot(1), &path, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+        let result = save_to(&snapshot(2), &path, false);
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+
+        if result.is_ok() {
+            // Running as root bypasses directory permissions; nothing to assert.
+            return;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(load_from(&path).unwrap().created_at, 1);
+    }
 }

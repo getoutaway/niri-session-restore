@@ -8,9 +8,12 @@
 //! WireGuard tunnel can take seconds, and the layout is already in place by then).
 //! Output goes to `$XDG_STATE_HOME/niri-session-restore/hooks.log`.
 
+use std::fs::{File, OpenOptions, Permissions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::snapshot;
 use crate::util;
@@ -64,25 +67,38 @@ pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Resul
     }
 
     let log = log_override.map(Path::to_path_buf).unwrap_or_else(log_path);
-    let mut log_arg = "/dev/null".to_string();
-    match ensure_log_file(&log) {
-        Ok(()) => log_arg = util::shell_quote(&log.to_string_lossy()),
-        Err(err) => eprintln!(
-            "warning: cannot write hook log {} ({err}); hook output is discarded",
-            log.display()
-        ),
-    }
+    let log_file = match open_log(&log, log_override.is_none()) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!(
+                "warning: cannot write hook log {} ({err:#}); hook output is discarded",
+                log.display()
+            );
+            None
+        }
+    };
 
     for job in jobs {
+        let (stdout, stderr) = match &log_file {
+            Some(file) => match (file.try_clone(), file.try_clone()) {
+                (Ok(out), Ok(err)) => (Stdio::from(out), Stdio::from(err)),
+                _ => (Stdio::null(), Stdio::null()),
+            },
+            None => (Stdio::null(), Stdio::null()),
+        };
         // A hook is a shell snippet, so run it through `sh -c`. The trailing `&` plus
         // immediate exit of the intermediate shell detaches it: the restore finishes
-        // (and the hotkey returns) while the tunnel is still coming up.
+        // (and the hotkey returns) while the tunnel is still coming up. The log fd is
+        // inherited directly; the pathname is never reopened by the shell.
         let wrapped = format!(
-            "printf '=== %s\\n' \"$(date -Is)\" >> {log_arg} 2>&1; ( {job} ) >> {log_arg} 2>&1 </dev/null &"
+            "printf '=== %s\\n' \"$(date -Is)\"; ( {job} ) </dev/null &"
         );
         std::process::Command::new("sh")
             .arg("-c")
             .arg(&wrapped)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
             .status()
             .with_context(|| format!("cannot start post-hook: {job}"))?;
         println!("post-hook started in background: {job}");
@@ -92,17 +108,59 @@ pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Resul
     Ok(())
 }
 
-fn ensure_log_file(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+/// Open the hook log once, or refuse it. A symlink is rejected before opening and the
+/// opened inode is compared with the pre-open lstat, so a swap in between is caught.
+/// Hard-linked files are rejected too: appending or chmod-ing them would touch a file
+/// the app does not own. Parent directories are trusted (see `snapshot::ensure_parent`).
+fn open_log(path: &Path, private_dir: bool) -> Result<File> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        snapshot::ensure_parent(parent, private_dir)?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+
+    let before = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow a symlink");
+            }
+            if !meta.is_file() {
+                bail!("not a regular file");
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("cannot inspect {}", path.display())),
+    };
+
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).mode(0o600);
+    if before.is_none() {
+        // O_EXCL: if anything appears after the lstat, fail instead of opening it.
+        options.create_new(true);
+    }
+    let file = options
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    Ok(())
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("not a regular file");
+    }
+    if let Some(before) = &before {
+        if before.dev() != meta.dev() || before.ino() != meta.ino() {
+            bail!("changed while opening");
+        }
+    }
+    if meta.nlink() != 1 {
+        bail!("has hard links");
+    }
+    file.set_permissions(Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot secure {}", path.display()))?;
+    Ok(file)
 }
 
 pub fn describe_sources() -> String {

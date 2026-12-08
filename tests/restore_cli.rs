@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -233,6 +234,24 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn wait_for_log(path: &Path, needle: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if std::fs::read_to_string(path)
+            .map(|log| log.contains(needle))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 fn fake() -> Fake {
     Fake {
         windows: Mutex::new(vec![window(7, "kitty", "term", 1, 1, 1, 800, 600)]),
@@ -382,4 +401,221 @@ fn no_spawn_skips_are_success() {
     assert!(out.status.success(), "expected --no-spawn skips are fine; stderr: {}", text(&out.stderr));
     assert!(text(&out.stdout).contains("layout verified:"), "stdout: {}", text(&out.stdout));
     assert!(wait_for_marker(&marker), "--no-spawn success must run the post-hook");
+}
+
+fn save_with_umask(dir: &Path, socket: &Path, state: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("umask 022; exec \"$@\"")
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_niri-session-restore"))
+        .arg("save")
+        .args(args)
+        .env("NIRI_SOCKET", socket)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", state);
+    command.output().unwrap()
+}
+
+#[test]
+fn umask_022_default_state_is_private() {
+    let dir = tmpdir("umask-default");
+    let socket = start_fake(&dir, fake());
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = save_with_umask(&dir, &socket, &state, &[]);
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let app = state.join("niri-session-restore");
+    assert_eq!(mode(&app), 0o700);
+    assert_eq!(mode(&app.join("session.json")), 0o600);
+    assert_eq!(mode(&state), 0o755, "shared XDG_STATE_HOME must not be chmodded");
+}
+
+#[test]
+fn custom_file_parent_mode_is_unchanged() {
+    let dir = tmpdir("custom-parent");
+    let socket = start_fake(&dir, fake());
+    let shared = dir.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let snapshot = shared.join("snapshot.json");
+
+    let out = save_with_umask(&dir, &socket, &dir.join("state"), &["--file", snapshot.to_str().unwrap()]);
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert_eq!(mode(&shared), 0o755, "custom parent must not be chmodded");
+    assert_eq!(mode(&snapshot), 0o600);
+}
+
+#[test]
+fn concurrent_saves_leave_one_whole_snapshot() {
+    let dir = tmpdir("concurrent-save");
+    let socket = start_fake(&dir, fake());
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        children.push(
+            Command::new(env!("CARGO_BIN_EXE_niri-session-restore"))
+                .arg("save")
+                .env("NIRI_SOCKET", &socket)
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("XDG_STATE_HOME", &state)
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+
+    let app = state.join("niri-session-restore");
+    let path = app.join("session.json");
+    let snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(mode(&path), 0o600);
+    let leftovers: Vec<_> = std::fs::read_dir(&app)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+}
+
+#[test]
+fn hook_log_receives_output_with_umask_022() {
+    let dir = tmpdir("log-output");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let log = dir.join("hooks.log");
+
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("umask 022; exec \"$@\"")
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_niri-session-restore"))
+        .arg("restore")
+        .arg("--file")
+        .arg(&snapshot)
+        .arg("--post-hook")
+        .arg("echo hook-output")
+        .arg("--hook-log")
+        .arg(&log)
+        .env("NIRI_SOCKET", &socket)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(wait_for_log(&log, "hook-output"), "hook output missing from log");
+    assert_eq!(mode(&log), 0o600);
+}
+
+#[test]
+fn hook_log_symlink_is_not_followed() {
+    let dir = tmpdir("log-symlink");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"victim").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let log = dir.join("hooks.log");
+    symlink(&victim, &log).unwrap();
+    let marker = dir.join("hook-ran");
+
+    let args = hooks_args(&dir, &marker);
+    let out = run_restore(&dir, &socket, &snapshot, &args.iter().map(String::as_str).collect::<Vec<_>>());
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(wait_for_marker(&marker), "hooks must still run without a usable log");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+    assert_eq!(mode(&victim), 0o644);
+}
+
+#[test]
+fn hook_log_hardlink_is_not_modified() {
+    let dir = tmpdir("log-hardlink");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"victim").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let log = dir.join("hooks.log");
+    std::fs::hard_link(&victim, &log).unwrap();
+    let marker = dir.join("hook-ran");
+
+    let args = hooks_args(&dir, &marker);
+    let out = run_restore(&dir, &socket, &snapshot, &args.iter().map(String::as_str).collect::<Vec<_>>());
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(wait_for_marker(&marker), "hooks must still run without a usable log");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+    assert_eq!(mode(&victim), 0o644);
+}
+
+#[test]
+fn save_tmp_symlink_and_hardlink_are_not_followed() {
+    let dir = tmpdir("tmp-links");
+    let socket = start_fake(&dir, fake());
+    let snapshot = dir.join("session.json");
+    let pidfile = dir.join("pid");
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(r#"echo $$ > "$1"; read _; exec "$2" save --file "$3""#)
+        .arg("sh")
+        .arg(&pidfile)
+        .arg(env!("CARGO_BIN_EXE_niri-session-restore"))
+        .arg(&snapshot)
+        .env("NIRI_SOCKET", &socket)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let pid = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "save did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let symlink_victim = dir.join("symlink-victim");
+    let hardlink_victim = dir.join("hardlink-victim");
+    std::fs::write(&symlink_victim, b"one").unwrap();
+    std::fs::write(&hardlink_victim, b"two").unwrap();
+    for victim in [&symlink_victim, &hardlink_victim] {
+        std::fs::set_permissions(victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    symlink(
+        &symlink_victim,
+        dir.join(format!(".session.json.tmp-{pid}-0")),
+    )
+    .unwrap();
+    std::fs::hard_link(
+        &hardlink_victim,
+        dir.join(format!(".session.json.tmp-{pid}-1")),
+    )
+    .unwrap();
+
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    assert!(child.wait().unwrap().success(), "save failed");
+    assert_eq!(std::fs::read(&symlink_victim).unwrap(), b"one");
+    assert_eq!(std::fs::read(&hardlink_victim).unwrap(), b"two");
+    assert_eq!(mode(&symlink_victim), 0o644);
+    assert_eq!(mode(&hardlink_victim), 0o644);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+    assert_eq!(saved["version"], 1);
 }

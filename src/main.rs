@@ -81,10 +81,11 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Save { file } => {
+            let private_dir = file.is_none();
             let path = file.unwrap_or_else(snapshot::default_state_path);
             let mut niri = niri::Niri::connect()?;
             let snap = snapshot::capture(&mut niri)?;
-            snapshot::save_to(&snap, &path)?;
+            snapshot::save_to(&snap, &path, private_dir)?;
             let tiled = snap
                 .windows
                 .iter()
