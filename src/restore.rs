@@ -99,9 +99,16 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             continue;
         }
 
-        let Some(command) = spawn_command(&state, opts.allow_saved_commands) else {
-            missing.push(format!("no launch command for {}", describe(&state)));
-            continue;
+        let command = match spawn_command(&state, opts.allow_saved_commands) {
+            Ok(Some(command)) => command,
+            Ok(None) => {
+                missing.push(format!("no launch command for {}", describe(&state)));
+                continue;
+            }
+            Err(err) => {
+                missing.push(format!("cannot launch {}: {err}", describe(&state)));
+                continue;
+            }
         };
         let label = describe(&state);
 
@@ -1095,21 +1102,27 @@ fn normalize_app_id(id: &str) -> String {
     id
 }
 
-fn spawn_command(state: &WinState, allow_saved_commands: bool) -> Option<String> {
-    let argv = if allow_saved_commands
+fn spawn_command(state: &WinState, allow_saved_commands: bool) -> Result<Option<String>> {
+    let (argv, cwd) = if allow_saved_commands
         && !state.cmdline.is_empty()
         && util::is_executable(&state.cmdline[0])
     {
-        state.cmdline.clone()
+        (state.cmdline.clone(), state.cwd.as_deref())
     } else if let Some(app_id) = &state.app_id {
         // With --allow-saved-commands (or the local default state), an unusable saved argv
         // falls back to the locally installed .desktop entry.
-        desktop::find_exec(app_id).unwrap_or_else(|| vec![app_id.clone()])
+        let argv = match desktop::find_exec(app_id) {
+            Ok(Some(argv)) => argv,
+            Ok(None) => vec![app_id.clone()],
+            Err(err) => return Err(anyhow!("{err}")),
+        };
+        // A saved cwd belongs to the saved process, not to the desktop entry.
+        (argv, None)
     } else {
-        return None;
+        return Ok(None);
     };
-    let cwd = allow_saved_commands.then_some(state.cwd.as_deref()).flatten();
-    Some(util::shell_command(cwd, &argv))
+    let cwd = cwd.filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir());
+    Ok(Some(util::shell_command(cwd, &argv)))
 }
 
 fn describe(state: &WinState) -> String {

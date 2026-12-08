@@ -1417,3 +1417,392 @@ fn unavailable_output_skips_spawn_for_missing_window() {
         "spawn happened despite an unavailable output"
     );
 }
+
+fn run_restore_env(
+    dir: &Path,
+    socket: &Path,
+    snapshot: &Path,
+    extra: &[&str],
+    envs: &[(&str, &str)],
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_niri-session-restore"));
+    command
+        .arg("restore")
+        .arg("--file")
+        .arg(snapshot)
+        .env("NIRI_SOCKET", socket)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"));
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    for arg in extra {
+        command.arg(arg);
+    }
+    command.output().unwrap()
+}
+
+fn write_desktop(dir: &Path, id: &str, body: &str) {
+    let applications = dir.join("applications");
+    std::fs::create_dir_all(&applications).unwrap();
+    std::fs::write(applications.join(format!("{id}.desktop")), body).unwrap();
+}
+
+#[test]
+fn desktop_duplicate_id_uses_xdg_data_home_first() {
+    let dir = tmpdir("desktop-priority");
+    let user_data = dir.join("user");
+    let system_data = dir.join("system");
+    write_desktop(&user_data, "priority-app", "[Desktop Entry]\nName=User\nExec=/bin/echo USER_MARKER\n");
+    write_desktop(&system_data, "priority-app", "[Desktop Entry]\nName=System\nExec=/bin/echo SYSTEM_MARKER\n");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("priority-app"),
+        "priority",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let user = user_data.to_str().unwrap();
+    let system = system_data.to_str().unwrap();
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[("XDG_DATA_HOME", user), ("XDG_DATA_DIRS", system)],
+    );
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("USER_MARKER")),
+        "user desktop entry was not used: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("SYSTEM_MARKER")),
+        "system duplicate won: {actions:?}"
+    );
+}
+
+#[test]
+fn flatpak_desktop_in_xdg_data_dirs_is_used() {
+    let dir = tmpdir("desktop-flatpak");
+    let flatpak_share = dir.join("flatpak/share");
+    write_desktop(&flatpak_share, "flat-app", "[Desktop Entry]\nName=Flat\nExec=/bin/echo FLATPAK_MARKER\n");
+    let user_data = dir.join("user");
+    std::fs::create_dir_all(&user_data).unwrap();
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("flat-app"),
+        "flat",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("XDG_DATA_DIRS", flatpak_share.to_str().unwrap()),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("FLATPAK_MARKER")),
+        "flatpak entry was not used"
+    );
+}
+
+#[test]
+fn missing_saved_cwd_is_not_cd_for_saved_argv() {
+    let dir = tmpdir("saved-cwd-missing");
+    let missing = dir.join("does-not-exist");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([{
+        "app_id": "saved-cwd-app",
+        "title": "saved",
+        "cmdline": ["/bin/true", "SAVED_ARG"],
+        "cwd": missing.to_str().unwrap(),
+        "workspace": {"Name": {"name": "main", "output": "eDP-1"}},
+        "placement": {"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}},
+        "focused": true
+    }]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[],
+    );
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    let spawn = actions
+        .iter()
+        .find(|action| action.contains("SpawnSh"))
+        .expect("saved argv was not spawned");
+    assert!(!spawn.contains("cd "), "missing cwd was used: {spawn}");
+}
+
+#[test]
+fn desktop_fallback_does_not_reuse_saved_cwd() {
+    let dir = tmpdir("desktop-cwd");
+    let user_data = dir.join("user");
+    write_desktop(&user_data, "desktop-cwd-app", "[Desktop Entry]\nName=Desktop Cwd\nExec=/bin/echo DESKTOP_CWD\n");
+    let missing = dir.join("does-not-exist");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([{
+        "app_id": "desktop-cwd-app",
+        "title": "desktop-cwd",
+        "cmdline": [],
+        "cwd": missing.to_str().unwrap(),
+        "workspace": {"Name": {"name": "main", "output": "eDP-1"}},
+        "placement": {"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}},
+        "focused": true
+    }]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[("XDG_DATA_HOME", user_data.to_str().unwrap())],
+    );
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    let spawn = actions
+        .iter()
+        .find(|action| action.contains("SpawnSh"))
+        .expect("desktop fallback was not spawned");
+    assert!(!spawn.contains("cd "), "desktop fallback reused saved cwd: {spawn}");
+}
+
+#[test]
+fn unsupported_desktop_exec_is_rejected_without_spawn() {
+    let dir = tmpdir("desktop-bad-exec");
+    let user_data = dir.join("user");
+    write_desktop(&user_data, "bad-app", "[Desktop Entry]\nName=Bad\nExec=/bin/echo %z\n");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("bad-app"),
+        "bad",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[("XDG_DATA_HOME", user_data.to_str().unwrap())],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("unsupported Exec field code %z"),
+        "missing diagnostic: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "invalid desktop Exec still spawned"
+    );
+}
+
+#[test]
+fn symlinked_desktop_file_is_followed_for_flatpak() {
+    let dir = tmpdir("desktop-symlink");
+    let flatpak_share = dir.join("flatpak/share");
+    let target = dir.join("target.desktop");
+    std::fs::write(&target, "[Desktop Entry]\nName=Symlink Flatpak\nExec=/bin/echo SYMLINK_MARKER\n").unwrap();
+    let applications = flatpak_share.join("applications");
+    std::fs::create_dir_all(&applications).unwrap();
+    std::os::unix::fs::symlink(&target, applications.join("flat-symlink.desktop")).unwrap();
+    let user_data = dir.join("user");
+    std::fs::create_dir_all(&user_data).unwrap();
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("flat-symlink"),
+        "flat-symlink",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("XDG_DATA_DIRS", flatpak_share.to_str().unwrap()),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SYMLINK_MARKER")),
+        "symlinked desktop file was not used"
+    );
+}
+
+#[test]
+fn nodisplay_entry_is_launchable_by_explicit_id() {
+    let dir = tmpdir("desktop-nodisplay");
+    let user_data = dir.join("user");
+    write_desktop(
+        &user_data,
+        "nodisplay-app",
+        "[Desktop Entry]\nName=NoDisplay\nNoDisplay=true\nExec=/bin/echo NODISPLAY_MARKER\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("nodisplay-app"),
+        "nodisplay",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[("XDG_DATA_HOME", user_data.to_str().unwrap())],
+    );
+    assert!(!out.status.success());
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("NODISPLAY_MARKER")),
+        "NoDisplay entry was not launched by explicit ID"
+    );
+}
+
+#[test]
+fn hidden_user_entry_masks_system_entry_and_does_not_spawn() {
+    let dir = tmpdir("desktop-hidden");
+    let user_data = dir.join("user");
+    let system_data = dir.join("system");
+    write_desktop(
+        &user_data,
+        "hidden-app",
+        "[Desktop Entry]\nName=Hidden\nHidden=true\nExec=/bin/echo USER_HIDDEN_MARKER\n",
+    );
+    write_desktop(
+        &system_data,
+        "hidden-app",
+        "[Desktop Entry]\nName=System\nExec=/bin/echo SYSTEM_HIDDEN_MARKER\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("hidden-app"),
+        "hidden",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("XDG_DATA_DIRS", system_data.to_str().unwrap()),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "hidden desktop entry still spawned"
+    );
+}
+
+#[test]
+fn startup_wm_class_dedupes_duplicate_desktop_ids_by_xdg_priority() {
+    let dir = tmpdir("desktop-wmclass");
+    let user_data = dir.join("user");
+    let system_data = dir.join("system");
+    write_desktop(
+        &user_data,
+        "wm-ui",
+        "[Desktop Entry]\nName=User WM\nStartupWMClass=wm-app\nExec=/bin/echo USER_WM_MARKER\n",
+    );
+    write_desktop(
+        &system_data,
+        "wm-ui",
+        "[Desktop Entry]\nName=System WM\nStartupWMClass=wm-app\nExec=/bin/echo SYSTEM_WM_MARKER\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("wm-app"),
+        "wm",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("XDG_DATA_DIRS", system_data.to_str().unwrap()),
+        ],
+    );
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("USER_WM_MARKER")),
+        "user WMClass entry was not used: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("SYSTEM_WM_MARKER")),
+        "lower-priority duplicate ID won: {actions:?}"
+    );
+}
