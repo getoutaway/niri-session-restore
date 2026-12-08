@@ -1,4 +1,5 @@
 /target
+__pycache__/
 /.cargo-home
 
 # Beads / Dolt files (added by bd init)
