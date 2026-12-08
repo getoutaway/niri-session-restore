@@ -160,6 +160,15 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             entries.len(),
             planned_spawns
         );
+        if !missing.is_empty() {
+            for problem in &missing {
+                eprintln!("warning: {problem}");
+            }
+            return Err(anyhow!(
+                "dry run incomplete: {} problem(s) (see warnings)",
+                missing.len()
+            ));
+        }
         return Ok(());
     }
 

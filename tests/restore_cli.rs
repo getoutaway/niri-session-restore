@@ -1830,3 +1830,35 @@ fn duplicate_app_foreign_title_is_not_moved() {
         "foreign Herdr window was touched: {actions:?}"
     );
 }
+
+#[test]
+fn dry_run_reports_ambiguous_duplicate_app() {
+    let dir = tmpdir("dry-run-ambiguous");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![window(68, "kitty", "herdr", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_tiled("kitty", "term", 1, 1, 800, 600),
+            saved_tiled("kitty", "term", 2, 1, 800, 600),
+        ]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--dry-run", "--no-hooks"]);
+    assert!(!out.status.success(), "dry-run must fail on incomplete plan");
+    assert!(
+        text(&out.stderr).contains("ambiguous"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("id: Some(68)")),
+        "dry-run touched the foreign window"
+    );
+}
