@@ -29,6 +29,8 @@ struct Fake {
     hidden: Vec<u64>,
     reads: Mutex<usize>,
     actions: Mutex<Vec<String>>,
+    /// Windows appended to the live list when a SpawnSh action is accepted.
+    spawn_windows: Mutex<Vec<Window>>,
 }
 
 fn window(id: u64, app: &str, title: &str, ws: u64, col: usize, tile: usize, w: i32, h: i32) -> Window {
@@ -125,6 +127,10 @@ fn start_fake_shared(dir: &Path, fake: Fake) -> (PathBuf, Arc<Fake>) {
                     Request::Action(action) => {
                         let label = format!("{action:?}");
                         served.actions.lock().unwrap().push(label.clone());
+                        if label.contains("SpawnSh") {
+                            let spawned = served.spawn_windows.lock().unwrap().clone();
+                            served.windows.lock().unwrap().extend(spawned);
+                        }
                         if served.reject.iter().any(|hit| label.contains(hit)) {
                             Err(format!("rejected for test: {label}"))
                         } else {
@@ -887,4 +893,238 @@ fn invalid_snapshot_is_rejected_before_ipc() {
     let stderr = text(&out.stderr);
     assert!(stderr.contains("unsupported snapshot version"), "{stderr}");
     assert!(!stderr.contains("cannot connect"), "{stderr}");
+}
+
+#[test]
+fn foreign_stack_next_to_restored_window_is_not_dissolved() {
+    let dir = tmpdir("foreign-stack");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "term", 1, 1, 1, 800, 600),
+        window(10, "other", "other-one", 1, 2, 1, 400, 600),
+        window(11, "other", "other-two", 1, 2, 2, 400, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("ExpelWindowFromColumn")),
+        "foreign stack was dissolved"
+    );
+}
+
+#[test]
+fn duplicate_titles_without_app_id_are_ambiguous() {
+    let dir = tmpdir("ambiguous-title");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![
+        window(7, "first", "same-title", 1, 1, 1, 800, 600),
+        window(8, "second", "same-title", 1, 1, 1, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let saved = saved_window(
+        None,
+        "same-title",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    );
+    let snapshot = write_snapshot(&dir, json!([saved]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("ambiguous"), "stderr: {}", text(&out.stderr));
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("MoveColumnToIndex")),
+        "ambiguous window was moved"
+    );
+}
+
+#[test]
+fn late_title_fallback_ignores_old_windows() {
+    let dir = tmpdir("late-old-window");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![window(20, "old-app", "term", 1, 2, 1, 800, 600)]);
+    live.spawn_windows = Mutex::new(vec![window(30, "new-app", "term", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([{
+        "app_id": "saved-app",
+        "title": "term",
+        "cmdline": [],
+        "cwd": null,
+        "workspace": {"Name": {"name": "main", "output": "eDP-1"}},
+        "placement": {"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}},
+        "focused": true
+    }]));
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("id: Some(30)")),
+        "new window was not placed: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("id: Some(20)")),
+        "old window was captured by the title fallback: {actions:?}"
+    );
+}
+
+#[test]
+fn vanished_target_is_skipped_without_focus_actions() {
+    let dir = tmpdir("vanished-target");
+    let mut live = fake();
+    live.hide_after = Some(2);
+    live.hidden = vec![7];
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("disappeared"), "stderr: {}", text(&out.stderr));
+    assert!(
+        !text(&out.stdout).contains("layout verified:"),
+        "vanished target reported success: {}",
+        text(&out.stdout)
+    );
+    assert!(
+        !text(&out.stdout).contains("restored "),
+        "vanished target reported success: {}",
+        text(&out.stdout)
+    );
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("ExpelWindowFromColumn")),
+        "vanished target still attempted stack actions: {actions:?}"
+    );
+}
+
+#[test]
+fn rejected_focus_window_stops_dependent_actions() {
+    let dir = tmpdir("focus-rejected");
+    let mut live = fake();
+    live.reject = vec!["FocusWindow".to_string()];
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("FocusTiling")),
+        "FocusTiling ran after FocusWindow failed: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("MoveColumnToIndex")),
+        "MoveColumnToIndex ran after FocusWindow failed: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("ConsumeWindowIntoColumn")),
+        "ConsumeWindowIntoColumn ran after FocusWindow failed: {actions:?}"
+    );
+}
+
+#[test]
+fn duplicate_titles_with_known_app_id_are_ambiguous() {
+    let dir = tmpdir("ambiguous-app-title");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "same-title", 1, 1, 1, 800, 600),
+        window(8, "kitty", "same-title", 1, 1, 1, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "same-title", 1, 1, 800, 600)]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("ambiguous"), "stderr: {}", text(&out.stderr));
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("MoveColumnToIndex")),
+        "ambiguous same-app window was moved"
+    );
+}
+
+#[test]
+fn rejected_expel_stops_ordering_before_column_moves() {
+    let dir = tmpdir("expel-rejected");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "term", 1, 1, 1, 800, 600),
+        window(10, "other", "other", 1, 1, 2, 800, 600),
+    ]);
+    live.reject = vec!["ExpelWindowFromColumn".to_string()];
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("MoveColumnToIndex")),
+        "MoveColumnToIndex ran after expel failed: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("ConsumeWindowIntoColumn")),
+        "ConsumeWindowIntoColumn ran after expel failed: {actions:?}"
+    );
+}
+
+#[test]
+fn unnoticeable_expel_stops_column_ordering() {
+    let dir = tmpdir("expel-no-effect");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "term", 1, 1, 1, 800, 600),
+        window(10, "other", "other", 1, 1, 2, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success(), "mixed stack must fail the restore");
+    assert!(
+        !text(&out.stdout).contains("layout verified:"),
+        "success was reported: {}",
+        text(&out.stdout)
+    );
+    assert!(
+        !text(&out.stdout).contains("restored "),
+        "success was reported: {}",
+        text(&out.stdout)
+    );
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("MoveColumnToIndex")),
+        "MoveColumnToIndex ran although the mixed stack remained: {actions:?}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("ConsumeWindowIntoColumn")),
+        "ConsumeWindowIntoColumn ran although the mixed stack remained: {actions:?}"
+    );
+    assert!(
+        text(&out.stderr).contains("share a column"),
+        "missing error text: {}",
+        text(&out.stderr)
+    );
 }

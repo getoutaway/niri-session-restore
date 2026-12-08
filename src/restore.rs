@@ -26,12 +26,19 @@ struct Entry {
     id: u64,
 }
 
+enum Pick {
+    Match(u64),
+    None,
+    Ambiguous,
+}
+
 pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
     let mut niri = Niri::connect()?;
     let cur_outputs = niri.outputs()?;
     let out_map = build_output_map(&snap.outputs, &cur_outputs);
 
     let cur_windows = niri.windows()?;
+    let initial_ids: HashSet<u64> = cur_windows.iter().map(|w| w.id).collect();
 
     let mut saved = snap.windows.clone();
     saved.sort_by_key(sort_key);
@@ -46,10 +53,17 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
     //    Waiting for the apps one by one would make the restore as slow as the sum of all
     //    their startup times, so waiting happens later, for all of them in parallel.
     for state in saved {
-        if let Some(id) = pick_existing(&cur_windows, &claimed, &state, false) {
-            claimed.insert(id);
-            entries.push(Entry { saved: state, id });
-            continue;
+        match pick_existing(&cur_windows, &claimed, &state, false, &initial_ids) {
+            Pick::Match(id) => {
+                claimed.insert(id);
+                entries.push(Entry { saved: state, id });
+                continue;
+            }
+            Pick::Ambiguous => {
+                missing.push(format!("ambiguous window match for {}", describe(&state)));
+                continue;
+            }
+            Pick::None => {}
         }
 
         if opts.no_spawn {
@@ -116,8 +130,8 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
             let mut late: HashSet<u64> = HashSet::new();
 
             for state in std::mem::take(&mut pending) {
-                match pick_existing(&windows, &claimed, &state, true) {
-                    Some(id) => {
+                match pick_existing(&windows, &claimed, &state, true, &initial_ids) {
+                    Pick::Match(id) => {
                         if opts.verbose {
                             println!("late window {} for {}", id, describe(&state));
                         }
@@ -125,7 +139,10 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
                         late.insert(id);
                         entries.push(Entry { saved: state, id });
                     }
-                    None => still_open.push(state),
+                    Pick::Ambiguous => {
+                        missing.push(format!("ambiguous late window match for {}", describe(&state)));
+                    }
+                    Pick::None => still_open.push(state),
                 }
             }
             pending = still_open;
@@ -506,10 +523,17 @@ fn order_tiled(niri: &mut Niri, tiled: &[&Entry], verbose: bool) -> Result<()> {
     // windows happened to show up: an app that started slowly is appended to `entries`
     // last, and using that order put a saved first column at the far right.
     let tiled = sorted_tiled(tiled);
+    let ours: HashSet<u64> = tiled.iter().map(|entry| entry.id).collect();
 
     // Activate the target workspace and make sure the tiling layout is focused.
-    act(niri, Action::FocusWindow { id: tiled[0].id }, "focus window");
-    act(niri, Action::FocusTiling {}, "focus tiling");
+    if !act(niri, Action::FocusWindow { id: tiled[0].id }, "focus window") {
+        eprintln!("warning: cannot focus window {}; skipping ordering", tiled[0].id);
+        return Ok(());
+    }
+    if !act(niri, Action::FocusTiling {}, "focus tiling") {
+        eprintln!("warning: cannot focus tiling; skipping ordering");
+        return Ok(());
+    }
 
     // Windows that are currently floating but were saved as tiled must go back to tiling.
     for entry in &tiled {
@@ -522,10 +546,12 @@ fn order_tiled(niri: &mut Niri, tiled: &[&Entry], verbose: bool) -> Result<()> {
 
     let anchor_ws = window_workspace(niri, tiled[0].id)?;
     let Some(anchor_ws) = anchor_ws else {
+        eprintln!("warning: window {} vanished before ordering; skipping", tiled[0].id);
         return Ok(());
     };
 
-    // 1. Expel every stacked window so each column holds exactly one window.
+    // 1. Expel every stacked window so each column holds exactly one window. Only our
+    // windows are expelled: a foreign stack next to them must keep its composition.
     for _ in 0..(tiled.len() * 4 + 8) {
         let windows = niri.windows()?;
         let mut columns: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
@@ -537,17 +563,51 @@ fn order_tiled(niri: &mut Niri, tiled: &[&Entry], verbose: bool) -> Result<()> {
                 columns.entry(col).or_default().push(window.id);
             }
         }
-        let Some((_, ids)) = columns.iter().find(|(_, ids)| ids.len() > 1) else {
+        let Some((_, ids)) = columns
+            .iter()
+            .find(|(_, ids)| ids.len() > 1 && ids.iter().any(|id| ours.contains(id)))
+        else {
             break;
         };
-        let victim = *ids.last().unwrap();
-        act(niri, Action::FocusWindow { id: victim }, "focus window");
-        act(niri, Action::ExpelWindowFromColumn {}, "expel window");
+        let Some(victim) = ids.iter().rev().find(|id| ours.contains(id)).copied() else {
+            break;
+        };
+        if !act(niri, Action::FocusWindow { id: victim }, "focus window") {
+            eprintln!("warning: cannot focus window {victim}; skipping ordering");
+            return Ok(());
+        }
+        if !act(niri, Action::ExpelWindowFromColumn {}, "expel window") {
+            eprintln!("warning: cannot expel window {victim}; skipping ordering");
+            return Ok(());
+        }
+    }
+
+    // The action may be accepted before niri reports the new layout. Re-read and refuse
+    // to move columns while any of our windows still shares one with another window.
+    let windows = niri.windows()?;
+    let mut live_columns: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for window in windows
+        .iter()
+        .filter(|w| w.workspace_id == Some(anchor_ws) && !w.is_floating)
+    {
+        if let Some((col, _)) = window.layout.pos_in_scrolling_layout {
+            live_columns.entry(col).or_default().push(window.id);
+        }
+    }
+    if live_columns
+        .values()
+        .any(|ids| ids.len() > 1 && ids.iter().any(|id| ours.contains(id)))
+    {
+        return Err(anyhow!(
+            "window(s) still share a column with other windows after expel"
+        ));
     }
 
     // 2. Put every window into its saved column, left to right.
     for (index, entry) in tiled.iter().enumerate() {
-        act(niri, Action::FocusWindow { id: entry.id }, "focus window");
+        if !act(niri, Action::FocusWindow { id: entry.id }, "focus window") {
+            continue;
+        }
         act(
             niri,
             Action::MoveColumnToIndex { index: index + 1 },
@@ -563,15 +623,21 @@ fn order_tiled(niri: &mut Niri, tiled: &[&Entry], verbose: bool) -> Result<()> {
     for (position, (_col, group)) in columns.iter().enumerate() {
         let anchor = group[0].id;
         for entry in &group[1..] {
-            act(niri, Action::FocusWindow { id: entry.id }, "focus window");
-            act(
+            if !act(niri, Action::FocusWindow { id: entry.id }, "focus window") {
+                continue;
+            }
+            if !act(
                 niri,
                 Action::MoveColumnToIndex {
                     index: position + 2,
                 },
                 "move column into place",
-            );
-            act(niri, Action::FocusWindow { id: anchor }, "focus column");
+            ) {
+                continue;
+            }
+            if !act(niri, Action::FocusWindow { id: anchor }, "focus column") {
+                continue;
+            }
             act(
                 niri,
                 Action::ConsumeWindowIntoColumn {},
@@ -624,9 +690,13 @@ fn apply_sizes(niri: &mut Niri, columns: &[(usize, Vec<&Entry>)]) {
 }
 
 /// Run one action; a single rejected action must not abandon the rest of the layout.
-fn act(niri: &mut Niri, action: Action, what: &str) {
-    if let Err(err) = niri.action(action) {
-        eprintln!("warning: {what} failed: {err:#}");
+fn act(niri: &mut Niri, action: Action, what: &str) -> bool {
+    match niri.action(action) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("warning: {what} failed: {err:#}");
+            false
+        }
     }
 }
 
@@ -813,57 +883,100 @@ fn pick_existing(
     claimed: &HashSet<u64>,
     saved: &WinState,
     allow_title_only: bool,
-) -> Option<u64> {
+    initial_ids: &HashSet<u64>,
+) -> Pick {
+    if saved.app_id.is_none() {
+        // Without an app_id only a unique title identifies a window; never pick the first one.
+        let Some(title) = saved.title.as_deref() else {
+            return Pick::Ambiguous;
+        };
+        let mut matches = windows.iter().filter(|w| {
+            !claimed.contains(&w.id)
+                && (!allow_title_only || !initial_ids.contains(&w.id))
+                && w.title.as_deref() == Some(title)
+        });
+        let first = matches.next();
+        return match (first, matches.next()) {
+            (None, _) => Pick::None,
+            (Some(window), None) => Pick::Match(window.id),
+            _ => Pick::Ambiguous,
+        };
+    }
+
     let candidates: Vec<&Window> = windows
         .iter()
         .filter(|w| !claimed.contains(&w.id) && app_matches(w, saved))
         .collect();
     if candidates.is_empty() {
         if !allow_title_only {
-            return None;
+            return Pick::None;
         }
         // A freshly spawned app can come up on another toolkit than the one that was
         // running when the snapshot was taken: Chromium sets the Wayland app id
         // "chromium" but the X11 WM_CLASS "chromium-browser". The window title still
-        // identifies it, which matters because otherwise a correct window stays
-        // unmatched and is left on whatever workspace had focus.
-        let title = saved.title.as_deref()?;
-        return windows
-            .iter()
-            .filter(|w| !claimed.contains(&w.id))
-            .find(|w| w.title.as_deref() == Some(title))
-            .map(|w| w.id);
+        // identifies it, but only a window that appeared after the spawn is a candidate,
+        // and only when it is unique.
+        let Some(title) = saved.title.as_deref() else {
+            return Pick::None;
+        };
+        let mut matches = windows.iter().filter(|w| {
+            !claimed.contains(&w.id)
+                && !initial_ids.contains(&w.id)
+                && w.title.as_deref() == Some(title)
+        });
+        let first = matches.next();
+        return match (first, matches.next()) {
+            (None, _) => Pick::None,
+            (Some(window), None) => Pick::Match(window.id),
+            _ => Pick::Ambiguous,
+        };
     }
 
     let saved_floating = matches!(saved.placement, Placement::Floating { .. });
 
     // 1. Same title and same layout kind is the strongest signal.
-    if let Some(title) = &saved.title {
-        if let Some(window) = candidates
-            .iter()
-            .find(|w| w.title.as_deref() == Some(title.as_str()) && w.is_floating == saved_floating)
-        {
-            return Some(window.id);
-        }
+    let same_title_layout: Vec<&Window> = candidates
+        .iter()
+        .copied()
+        .filter(|w| {
+            saved.title.as_deref() == w.title.as_deref() && w.is_floating == saved_floating
+        })
+        .collect();
+    match same_title_layout.len() {
+        1 => return Pick::Match(same_title_layout[0].id),
+        count if count > 1 => return Pick::Ambiguous,
+        _ => {}
     }
 
     // 2. Same title.
-    if let Some(title) = &saved.title {
-        if let Some(window) = candidates
-            .iter()
-            .find(|w| w.title.as_deref() == Some(title.as_str()))
-        {
-            return Some(window.id);
-        }
+    let same_title: Vec<&Window> = candidates
+        .iter()
+        .copied()
+        .filter(|w| saved.title.as_deref() == w.title.as_deref())
+        .collect();
+    match same_title.len() {
+        1 => return Pick::Match(same_title[0].id),
+        count if count > 1 => return Pick::Ambiguous,
+        _ => {}
     }
 
     // 3. Same layout kind (floating vs tiled).
-    if let Some(window) = candidates.iter().find(|w| w.is_floating == saved_floating) {
-        return Some(window.id);
+    let same_layout: Vec<&Window> = candidates
+        .iter()
+        .copied()
+        .filter(|w| w.is_floating == saved_floating)
+        .collect();
+    match same_layout.len() {
+        1 => return Pick::Match(same_layout[0].id),
+        count if count > 1 => return Pick::Ambiguous,
+        _ => {}
     }
 
     // 4. Any window of this app.
-    candidates.first().map(|w| w.id)
+    match candidates.len() {
+        1 => Pick::Match(candidates[0].id),
+        _ => Pick::Ambiguous,
+    }
 }
 
 fn app_matches(window: &Window, saved: &WinState) -> bool {
@@ -981,4 +1094,147 @@ fn window_workspace(niri: &mut Niri, id: u64) -> Result<Option<u64>> {
         .into_iter()
         .find(|w| w.id == id)
         .and_then(|w| w.workspace_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use niri_ipc::{Window, WindowLayout};
+
+    fn window(id: u64, app: Option<&str>, title: &str) -> Window {
+        Window {
+            id,
+            title: Some(title.to_string()),
+            app_id: app.map(str::to_string),
+            pid: None,
+            workspace_id: Some(1),
+            is_focused: false,
+            is_floating: false,
+            is_urgent: false,
+            layout: WindowLayout {
+                pos_in_scrolling_layout: Some((1, 1)),
+                tile_size: (800.0, 600.0),
+                window_size: (800, 600),
+                tile_pos_in_workspace_view: Some((0.0, 0.0)),
+                window_offset_in_tile: (0.0, 0.0),
+            },
+            focus_timestamp: None,
+        }
+    }
+
+    fn saved(app: Option<&str>, title: &str) -> WinState {
+        WinState {
+            app_id: app.map(str::to_string),
+            title: Some(title.to_string()),
+            cmdline: Vec::new(),
+            cwd: None,
+            workspace: WsRef::Name {
+                name: "main".to_string(),
+                output: None,
+            },
+            placement: Placement::Tiled {
+                col: 1,
+                tile: 1,
+                width: 800,
+                height: 600,
+            },
+            focused: true,
+        }
+    }
+
+    #[test]
+    fn no_app_id_duplicate_title_is_ambiguous() {
+        let windows = [window(1, Some("a"), "same"), window(2, Some("b"), "same")];
+        let pick = pick_existing(&windows, &HashSet::new(), &saved(None, "same"), false, &HashSet::new());
+        assert!(matches!(pick, Pick::Ambiguous));
+    }
+
+    #[test]
+    fn no_app_id_unique_title_matches() {
+        let windows = [window(1, Some("a"), "unique")];
+        let pick = pick_existing(&windows, &HashSet::new(), &saved(None, "unique"), false, &HashSet::new());
+        assert!(matches!(pick, Pick::Match(1)));
+    }
+
+    #[test]
+    fn title_fallback_ignores_initial_windows() {
+        let windows = [
+            window(1, Some("old"), "term"),
+            window(2, Some("new"), "term"),
+        ];
+        let initial: HashSet<u64> = [1].into_iter().collect();
+        let pick = pick_existing(
+            &windows,
+            &HashSet::new(),
+            &saved(Some("saved"), "term"),
+            true,
+            &initial,
+        );
+        assert!(matches!(pick, Pick::Match(2)));
+    }
+
+    #[test]
+    fn title_fallback_requires_one_new_window() {
+        let windows = [
+            window(2, Some("new-a"), "term"),
+            window(3, Some("new-b"), "term"),
+        ];
+        let pick = pick_existing(
+            &windows,
+            &HashSet::new(),
+            &saved(Some("saved"), "term"),
+            true,
+            &HashSet::new(),
+        );
+        assert!(matches!(pick, Pick::Ambiguous));
+    }
+
+    #[test]
+    fn no_app_id_late_match_ignores_initial_window() {
+        let windows = [
+            window(1, Some("old"), "term"),
+            window(2, Some("new"), "term"),
+        ];
+        let initial: HashSet<u64> = [1].into_iter().collect();
+        let pick = pick_existing(
+            &windows,
+            &HashSet::new(),
+            &saved(None, "term"),
+            true,
+            &initial,
+        );
+        assert!(matches!(pick, Pick::Match(2)));
+    }
+
+    #[test]
+    fn same_app_id_duplicate_title_is_ambiguous() {
+        let windows = [
+            window(1, Some("app"), "same"),
+            window(2, Some("app"), "same"),
+        ];
+        let pick = pick_existing(
+            &windows,
+            &HashSet::new(),
+            &saved(Some("app"), "same"),
+            false,
+            &HashSet::new(),
+        );
+        assert!(matches!(pick, Pick::Ambiguous));
+    }
+
+    #[test]
+    fn same_app_id_unique_title_matches() {
+        let windows = [
+            window(1, Some("app"), "same"),
+            window(2, Some("app"), "other"),
+        ];
+        let pick = pick_existing(
+            &windows,
+            &HashSet::new(),
+            &saved(Some("app"), "same"),
+            false,
+            &HashSet::new(),
+        );
+        assert!(matches!(pick, Pick::Match(1)));
+    }
 }
