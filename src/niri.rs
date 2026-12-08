@@ -7,13 +7,17 @@ use niri_ipc::{Action, Output, Reply, Request, Response, Window, Workspace};
 
 pub struct Niri {
     socket: niri_ipc::socket::Socket,
+    action_errors: Vec<String>,
 }
 
 impl Niri {
     pub fn connect() -> Result<Self> {
         let socket = niri_ipc::socket::Socket::connect()
             .context("cannot connect to niri IPC (is NIRI_SOCKET set?)")?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            action_errors: Vec::new(),
+        })
     }
 
     fn send(&mut self, request: Request) -> Result<Response> {
@@ -25,10 +29,22 @@ impl Niri {
     }
 
     pub fn action(&mut self, action: Action) -> Result<()> {
-        match self.send(Request::Action(action))? {
-            Response::Handled => Ok(()),
-            other => Err(anyhow!("unexpected response to action: {other:?}")),
+        let label = format!("{action:?}");
+        let result = self
+            .send(Request::Action(action))
+            .and_then(|response| match response {
+                Response::Handled => Ok(()),
+                other => Err(anyhow!("unexpected response to action: {other:?}")),
+            });
+        if let Err(err) = &result {
+            self.action_errors.push(format!("{label}: {err:#}"));
         }
+        result
+    }
+
+    /// Action failures seen since the last call; cleared on return.
+    pub fn take_action_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.action_errors)
     }
 
     pub fn windows(&mut self) -> Result<Vec<Window>> {

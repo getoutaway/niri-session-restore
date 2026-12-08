@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use niri_ipc::{
     Action, Output, PositionChange, SizeChange, Window, Workspace, WorkspaceReferenceArg,
 };
@@ -39,6 +39,7 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut pending: Vec<WinState> = Vec::new();
     let mut planned_spawns = 0usize;
+    let mut missing: Vec<String> = Vec::new();
 
     // 1. Match windows that are already open, and launch every missing app up front.
     //    Waiting for the apps one by one would make the restore as slow as the sum of all
@@ -56,7 +57,7 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
         }
 
         let Some(command) = spawn_command(&state) else {
-            eprintln!("skip {} (no launch command)", describe(&state));
+            missing.push(format!("no launch command for {}", describe(&state)));
             continue;
         };
 
@@ -69,10 +70,15 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
         if opts.verbose {
             println!("spawn: {command}");
         }
-        niri.action(Action::SpawnSh {
-            command: command.clone(),
-        })
-        .with_context(|| format!("spawn failed: {command}"))?;
+        if let Err(err) = niri
+            .action(Action::SpawnSh {
+                command: command.clone(),
+            })
+            .with_context(|| format!("spawn failed: {command}"))
+        {
+            eprintln!("warning: {err:#}");
+            continue;
+        }
         pending.push(state);
     }
 
@@ -132,37 +138,39 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
         }
 
         for state in &pending {
-            eprintln!(
+            missing.push(format!(
                 "no window appeared for {} within {}s (left where the app opened it)",
                 describe(state),
                 opts.timeout.as_secs()
-            );
+            ));
         }
     }
 
     // 4. Check the result and repair anything that drifted while the apps were starting.
     let report = verify_and_repair(&mut niri, &entries, &out_map, opts)?;
-    if report.problems.is_empty() {
-        println!(
-            "layout verified: {} window(s) on the saved workspaces, columns and sizes",
-            report.checked
-        );
-    } else {
-        println!(
-            "layout verified with {} problem(s): {}/{} window(s) in place",
-            report.problems.len(),
-            report.checked - report.problems.len(),
-            report.checked
-        );
-        for problem in &report.problems {
-            eprintln!("warning: {problem}");
-        }
-    }
 
-    // 5. Restore focus.
+    // 5. Restore focus; its failure is part of the final result.
     if let Some(focused) = entries.iter().find(|e| e.saved.focused) {
         let _ = niri.action(Action::FocusWindow { id: focused.id });
     }
+
+    let mut problems = report.problems;
+    problems.extend(missing);
+    problems.extend(niri.take_action_errors());
+    if !problems.is_empty() {
+        for problem in &problems {
+            eprintln!("warning: {problem}");
+        }
+        return Err(anyhow!(
+            "restore incomplete: {} problem(s) (see warnings)",
+            problems.len()
+        ));
+    }
+
+    println!(
+        "layout verified: {} window(s) on the saved workspaces, columns and sizes",
+        report.checked
+    );
     println!("restored {} window(s)", entries.len());
 
     Ok(())
@@ -207,27 +215,36 @@ fn verify_and_repair(
         let mut reasons: Vec<String> = Vec::new();
         for entry in entries {
             let Some(window) = windows.iter().find(|w| w.id == entry.id) else {
+                reasons.push(format!(
+                    "window {} ({}) disappeared before the final check",
+                    entry.id,
+                    describe(&entry.saved)
+                ));
                 continue;
             };
+            if expected_workspace(&entry.saved.workspace, &workspaces, out_map).is_none() {
+                reasons.push(format!(
+                    "target workspace {:?} for window {} ({}) not found",
+                    entry.saved.workspace,
+                    entry.id,
+                    describe(&entry.saved)
+                ));
+                continue;
+            }
             let single =
                 column_is_single(entries, &entry.saved.workspace, saved_col(entry));
             if let Some(reason) = drift_reason(window, entry, &workspaces, out_map, single) {
                 drifted.push(entry);
-                if attempt == 1 {
-                    reasons.push(format!(
-                        "window {} ({}) {}",
-                        entry.id,
-                        describe(&entry.saved),
-                        reason
-                    ));
-                }
+                reasons.push(format!(
+                    "window {} ({}) {}",
+                    entry.id,
+                    describe(&entry.saved),
+                    reason
+                ));
             }
         }
 
-        if drifted.is_empty() {
-            return Ok(report);
-        }
-        if attempt == 2 {
+        if drifted.is_empty() || attempt == 2 {
             report.problems = reasons;
             return Ok(report);
         }
