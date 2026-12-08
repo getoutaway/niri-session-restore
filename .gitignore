@@ -7,3 +7,9 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Local session data and agent state (never commit)
+.opencode/
+session.json
+session.json.tmp
+hooks.log

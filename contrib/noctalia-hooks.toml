@@ -1,0 +1,7 @@
+
+[hooks]
+logging_out   = "niri-session-restore save"
+rebooting     = "niri-session-restore save"
+shutting_down = "niri-session-restore save"
+
+# started = "niri-session-restore restore"

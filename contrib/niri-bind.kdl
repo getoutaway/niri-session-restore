@@ -1,0 +1,6 @@
+
+binds {
+    Mod+Shift+R { spawn-sh "niri-session-restore restore"; }
+
+    Mod+Shift+S { spawn-sh "niri-session-restore save"; }
+}
