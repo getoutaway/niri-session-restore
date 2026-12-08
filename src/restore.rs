@@ -187,10 +187,79 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let windows = niri.windows()?;
-            let mut still_open: Vec<WinState> = Vec::with_capacity(pending.len());
             let mut late: HashSet<u64> = HashSet::new();
 
+            // Identical spawned windows are a set: pair the whole group only when the
+            // number of new candidates matches the number of saved duplicates.
+            let mut duplicate_groups: Vec<((String, Option<String>, bool), Vec<WinState>)> =
+                Vec::new();
+            let mut remaining: Vec<WinState> = Vec::new();
             for state in std::mem::take(&mut pending) {
+                let duplicated_app = state
+                    .app_id
+                    .as_ref()
+                    .is_some_and(|app_id| app_counts.get(app_id).copied().unwrap_or(0) > 1);
+                if !duplicated_app {
+                    remaining.push(state);
+                    continue;
+                }
+                let key = (
+                    state.app_id.clone().unwrap(),
+                    state.title.clone(),
+                    matches!(state.placement, Placement::Floating { .. }),
+                );
+                if let Some((_, group)) =
+                    duplicate_groups.iter_mut().find(|(existing, _)| *existing == key)
+                {
+                    group.push(state);
+                } else {
+                    duplicate_groups.push((key, vec![state]));
+                }
+            }
+
+            for ((_app_id, title, floating), mut group) in duplicate_groups {
+                let representative = &group[0];
+                let mut candidates: Vec<&Window> = windows
+                    .iter()
+                    .filter(|window| {
+                        !claimed.contains(&window.id)
+                            && !initial_ids.contains(&window.id)
+                            && window.is_floating == floating
+                            && window.title.as_deref() == title.as_deref()
+                            && app_matches(window, representative)
+                    })
+                    .collect();
+
+                if candidates.len() == group.len() {
+                    group.sort_by_key(sort_key);
+                    candidates.sort_by_key(|window| window.id);
+                    for (state, window) in group.into_iter().zip(candidates) {
+                        if opts.verbose {
+                            println!("late window {} for {}", window.id, describe(&state));
+                        }
+                        claimed.insert(window.id);
+                        late.insert(window.id);
+                        entries.push(Entry {
+                            saved: state,
+                            id: window.id,
+                        });
+                    }
+                } else if !candidates.is_empty() {
+                    for state in &group {
+                        missing.push(format!(
+                            "ambiguous late window set for {} ({} new candidates for {} saved)",
+                            describe(state),
+                            candidates.len(),
+                            group.len()
+                        ));
+                    }
+                } else {
+                    remaining.extend(group);
+                }
+            }
+
+            let mut still_open: Vec<WinState> = Vec::with_capacity(remaining.len());
+            for state in remaining {
                 let duplicated_app = state
                     .app_id
                     .as_ref()

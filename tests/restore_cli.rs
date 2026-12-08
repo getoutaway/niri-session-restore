@@ -29,7 +29,7 @@ struct Fake {
     hidden: Vec<u64>,
     reads: Mutex<usize>,
     actions: Mutex<Vec<String>>,
-    /// Windows appended to the live list when a SpawnSh action is accepted.
+    /// Windows appended to the live list on the first accepted SpawnSh.
     spawn_windows: Mutex<Vec<Window>>,
 }
 
@@ -161,7 +161,7 @@ fn start_fake_shared(dir: &Path, fake: Fake) -> (PathBuf, Arc<Fake>) {
                         let label = format!("{action:?}");
                         served.actions.lock().unwrap().push(label.clone());
                         if label.contains("SpawnSh") {
-                            let spawned = served.spawn_windows.lock().unwrap().clone();
+                            let spawned = std::mem::take(&mut *served.spawn_windows.lock().unwrap());
                             served.windows.lock().unwrap().extend(spawned);
                         }
                         if served.reject.iter().any(|hit| label.contains(hit)) {
@@ -1860,5 +1860,113 @@ fn dry_run_reports_ambiguous_duplicate_app() {
             .iter()
             .any(|action| action.contains("id: Some(68)")),
         "dry-run touched the foreign window"
+    );
+}
+
+#[test]
+fn cold_start_two_identical_windows_are_assigned() {
+    let dir = tmpdir("cold-start-identical");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    live.spawn_windows = Mutex::new(vec![
+        window(89, "kitty", "~", 1, 1, 1, 800, 600),
+        window(90, "kitty", "~", 1, 2, 1, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_tiled("kitty", "~", 1, 1, 800, 600),
+            saved_tiled("kitty", "~", 2, 1, 800, 600),
+        ]),
+    );
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("id: Some(89)")),
+        "first spawned window was not assigned: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action.contains("id: Some(90)")),
+        "second spawned window was not assigned: {actions:?}"
+    );
+}
+
+#[test]
+fn cold_start_incomplete_duplicate_set_is_ambiguous() {
+    let dir = tmpdir("cold-start-incomplete");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    live.spawn_windows = Mutex::new(vec![window(89, "kitty", "~", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_tiled("kitty", "~", 1, 1, 800, 600),
+            saved_tiled("kitty", "~", 2, 1, 800, 600),
+        ]),
+    );
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("ambiguous late window set"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("FocusWindow")),
+        "partial set was still moved: {actions:?}"
+    );
+}
+
+#[test]
+fn cold_start_extra_duplicate_candidates_are_ambiguous() {
+    let dir = tmpdir("cold-start-extra");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    live.spawn_windows = Mutex::new(vec![
+        window(89, "kitty", "~", 1, 1, 1, 800, 600),
+        window(90, "kitty", "~", 1, 2, 1, 800, 600),
+        window(91, "kitty", "~", 1, 3, 1, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_tiled("kitty", "~", 1, 1, 800, 600),
+            saved_tiled("kitty", "~", 2, 1, 800, 600),
+        ]),
+    );
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("ambiguous late window set"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains("FocusWindow")),
+        "extra set was still moved: {actions:?}"
     );
 }
