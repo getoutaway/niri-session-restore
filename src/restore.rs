@@ -16,6 +16,7 @@ use crate::util;
 pub struct RestoreOpts {
     pub dry_run: bool,
     pub no_spawn: bool,
+    pub allow_saved_commands: bool,
     pub timeout: Duration,
     pub verbose: bool,
 }
@@ -52,11 +53,11 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
         }
 
         if opts.no_spawn {
-            eprintln!("skip {} (no window and --no-spawn)", describe(&state));
+            eprintln!("skip {} (no window, spawning disabled)", describe(&state));
             continue;
         }
 
-        let Some(command) = spawn_command(&state) else {
+        let Some(command) = spawn_command(&state, opts.allow_saved_commands) else {
             missing.push(format!("no launch command for {}", describe(&state)));
             continue;
         };
@@ -888,15 +889,21 @@ fn normalize_app_id(id: &str) -> String {
     id
 }
 
-fn spawn_command(state: &WinState) -> Option<String> {
-    let argv = if !state.cmdline.is_empty() && util::is_executable(&state.cmdline[0]) {
+fn spawn_command(state: &WinState, allow_saved_commands: bool) -> Option<String> {
+    let argv = if allow_saved_commands
+        && !state.cmdline.is_empty()
+        && util::is_executable(&state.cmdline[0])
+    {
         state.cmdline.clone()
     } else if let Some(app_id) = &state.app_id {
+        // With --allow-saved-commands (or the local default state), an unusable saved argv
+        // falls back to the locally installed .desktop entry.
         desktop::find_exec(app_id).unwrap_or_else(|| vec![app_id.clone()])
     } else {
         return None;
     };
-    Some(util::shell_command(state.cwd.as_deref(), &argv))
+    let cwd = allow_saved_commands.then_some(state.cwd.as_deref()).flatten();
+    Some(util::shell_command(cwd, &argv))
 }
 
 fn describe(state: &WinState) -> String {

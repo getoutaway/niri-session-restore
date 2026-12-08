@@ -16,6 +16,7 @@ use crate::niri::Niri;
 use crate::util;
 
 pub const SNAPSHOT_VERSION: u32 = 1;
+const MAX_DIMENSION: i32 = 100_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Snapshot {
@@ -78,6 +79,65 @@ pub struct WinState {
     pub workspace: WsRef,
     pub placement: Placement,
     pub focused: bool,
+}
+
+impl Snapshot {
+    /// Validate data before any IPC: a foreign or corrupted snapshot must not drive actions.
+    fn validate(&self) -> Result<()> {
+        if self.version != SNAPSHOT_VERSION {
+            return Err(anyhow!("unsupported snapshot version {}", self.version));
+        }
+        for (index, window) in self.windows.iter().enumerate() {
+            let number = index + 1;
+            match &window.workspace {
+                WsRef::Index { idx, .. } if *idx == 0 => {
+                    return Err(anyhow!("window {number}: workspace index must be >= 1"));
+                }
+                WsRef::Name { name, .. } if name.is_empty() => {
+                    return Err(anyhow!("window {number}: workspace name is empty"));
+                }
+                _ => {}
+            }
+            match window.placement {
+                Placement::Tiled {
+                    col,
+                    tile,
+                    width,
+                    height,
+                } => {
+                    if col == 0 || tile == 0 {
+                        return Err(anyhow!(
+                            "window {number}: column and tile must be >= 1"
+                        ));
+                    }
+                    check_dimensions(number, width, height)?;
+                }
+                Placement::Floating {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if !x.is_finite() || !y.is_finite() {
+                        return Err(anyhow!(
+                            "window {number}: floating coordinates must be finite"
+                        ));
+                    }
+                    check_dimensions(number, width, height)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_dimensions(window: usize, width: i32, height: i32) -> Result<()> {
+    if width <= 0 || height <= 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(anyhow!(
+            "window {window}: size {width}x{height} is out of range"
+        ));
+    }
+    Ok(())
 }
 
 pub fn capture(niri: &mut Niri, include_context: bool) -> Result<Snapshot> {
@@ -274,6 +334,9 @@ pub fn load_from(path: &PathBuf) -> Result<Snapshot> {
         .with_context(|| format!("cannot read snapshot {}", path.display()))?;
     let snapshot: Snapshot =
         serde_json::from_str(&text).with_context(|| format!("invalid snapshot {}", path.display()))?;
+    snapshot
+        .validate()
+        .with_context(|| format!("invalid snapshot {}", path.display()))?;
     Ok(snapshot)
 }
 
@@ -386,5 +449,92 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(load_from(&path).unwrap().created_at, 1);
+    }
+
+    fn placed(ws: WsRef, placement: Placement) -> WinState {
+        WinState {
+            app_id: Some("kitty".to_string()),
+            title: Some("term".to_string()),
+            cmdline: Vec::new(),
+            cwd: None,
+            workspace: ws,
+            placement,
+            focused: true,
+        }
+    }
+
+    fn tiled(width: i32, height: i32) -> Placement {
+        Placement::Tiled {
+            col: 1,
+            tile: 1,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_bad_version_indexes_sizes_and_coordinates() {
+        let mut bad = snapshot(1);
+        bad.version = 2;
+        assert!(bad.validate().is_err());
+
+        let mut bad = snapshot(1);
+        bad.windows.push(placed(
+            WsRef::Index {
+                idx: 0,
+                output: None,
+            },
+            tiled(800, 600),
+        ));
+        assert!(bad.validate().is_err());
+
+        for (width, height) in [(0, 600), (-1, 600), (800, 0), (100_001, 600)] {
+            let mut bad = snapshot(1);
+            bad.windows.push(placed(
+                WsRef::Name {
+                    name: "main".to_string(),
+                    output: None,
+                },
+                tiled(width, height),
+            ));
+            assert!(bad.validate().is_err(), "{width}x{height} must be rejected");
+        }
+
+        let mut bad = snapshot(1);
+        bad.windows.push(placed(
+            WsRef::Name {
+                name: "main".to_string(),
+                output: None,
+            },
+            Placement::Floating {
+                x: f64::INFINITY,
+                y: 0.0,
+                width: 600,
+                height: 400,
+            },
+        ));
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_legacy_v1_with_context() {
+        let mut good = snapshot(1);
+        good.windows.push(WinState {
+            cmdline: vec!["/bin/true".to_string()],
+            cwd: Some("/tmp".to_string()),
+            ..placed(
+                WsRef::Name {
+                    name: "main".to_string(),
+                    output: Some("eDP-1".to_string()),
+                },
+                Placement::Floating {
+                    x: 100.0,
+                    y: 200.0,
+                    width: 600,
+                    height: 400,
+                },
+            )
+        });
+        assert!(good.validate().is_ok());
     }
 }

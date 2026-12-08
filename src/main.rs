@@ -43,6 +43,9 @@ enum Command {
         /// Snapshot path (default: $XDG_STATE_HOME/niri-session-restore/session.json).
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Replay the snapshot's argv/cwd (unsafe for untrusted --file snapshots).
+        #[arg(long)]
+        allow_saved_commands: bool,
         /// Only print what would happen, change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -105,6 +108,7 @@ fn run() -> Result<()> {
         }
         Command::Restore {
             file,
+            allow_saved_commands,
             dry_run,
             timeout,
             no_spawn,
@@ -113,11 +117,15 @@ fn run() -> Result<()> {
             hook_log,
             verbose,
         } => {
+            // A foreign --file must not launch anything unless the user opts in; --no-spawn still wins.
+            let no_spawn = no_spawn || (file.is_some() && !allow_saved_commands);
+            let replay_saved = allow_saved_commands || file.is_none();
             let path = file.unwrap_or_else(snapshot::default_state_path);
             let snap = snapshot::load_from(&path)?;
             let opts = restore::RestoreOpts {
                 dry_run,
                 no_spawn,
+                allow_saved_commands: replay_saved,
                 timeout: Duration::from_secs(timeout),
                 verbose,
             };

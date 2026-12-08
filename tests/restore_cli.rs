@@ -371,7 +371,7 @@ fn pending_timeout_fails_and_skips_hooks() {
     let snapshot = write_snapshot(&dir, json!([saved_tiled("late", "late window", 1, 1, 800, 600)]));
     let marker = dir.join("hook-ran");
     let args = hooks_args(&dir, &marker);
-    let mut all: Vec<&str> = vec!["--timeout", "0"];
+    let mut all: Vec<&str> = vec!["--timeout", "0", "--allow-saved-commands"];
     all.extend(args.iter().map(String::as_str));
     let out = run_restore(&dir, &socket, &snapshot, &all);
 
@@ -395,7 +395,9 @@ fn missing_launch_command_fails_and_skips_hooks() {
     let snapshot = write_snapshot(&dir, json!([saved]));
     let marker = dir.join("hook-ran");
     let args = hooks_args(&dir, &marker);
-    let out = run_restore(&dir, &socket, &snapshot, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut all: Vec<&str> = vec!["--allow-saved-commands"];
+    all.extend(args.iter().map(String::as_str));
+    let out = run_restore(&dir, &socket, &snapshot, &all);
 
     assert!(!out.status.success(), "missing launch command must fail; stdout: {}", text(&out.stdout));
     assert!(text(&out.stderr).contains("no launch command"), "stderr: {}", text(&out.stderr));
@@ -698,7 +700,12 @@ fn diagnostics_hide_argv_cwd_and_hook_text() {
     assert!(!text(&out.stdout).contains(marker), "dry-run leaked argv/cwd");
     assert!(!text(&out.stderr).contains(marker), "dry-run stderr leaked argv/cwd");
 
-    let out = run_restore(&dir, &socket, &snapshot, &["--verbose", "--timeout", "0"]);
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--verbose", "--timeout", "0", "--allow-saved-commands"],
+    );
     assert!(!out.status.success(), "spawn attempt without a window must fail");
     assert!(!text(&out.stdout).contains(marker), "verbose leaked argv/cwd");
     assert!(!text(&out.stderr).contains(marker), "error output leaked argv/cwd");
@@ -729,11 +736,155 @@ fn legacy_snapshot_with_cmdline_still_spawns() {
         "focused": true
     }]));
 
-    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+    );
     assert!(!out.status.success(), "no window appeared, so restore must fail");
     let actions = fake_state.actions.lock().unwrap();
     assert!(
-        actions.iter().any(|action| action.contains("SpawnSh")),
+        actions.iter().any(|action| action.contains("legacy-marker")),
         "legacy cmdline was not used for spawn: {actions:?}"
     );
+}
+
+fn command_snapshot(dir: &Path, marker: &str) -> PathBuf {
+    write_snapshot(dir, json!([{
+        "app_id": "marker-app",
+        "title": "marker",
+        "cmdline": ["/bin/true", marker],
+        "cwd": null,
+        "workspace": {"Name": {"name": "main", "output": "eDP-1"}},
+        "placement": {"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}},
+        "focused": true
+    }]))
+}
+
+#[test]
+fn foreign_file_does_not_spawn_without_flag() {
+    let marker = "NSR_REPLAY_COMMAND_MARKER";
+    let dir = tmpdir("foreign-default");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = command_snapshot(&dir, marker);
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(out.status.success(), "foreign file without launch must still place open windows: {}", text(&out.stderr));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions.iter().any(|action| action.contains(marker)),
+        "foreign --file replayed saved argv by default"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("SpawnSh")),
+        "foreign --file launched something by default: {actions:?}"
+    );
+    drop(actions);
+
+    let dir = tmpdir("foreign-allowed");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = command_snapshot(&dir, marker);
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains(marker)),
+        "--allow-saved-commands did not replay saved argv"
+    );
+
+    let dir = tmpdir("foreign-no-spawn");
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = command_snapshot(&dir, marker);
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &[
+            "--timeout",
+            "0",
+            "--no-hooks",
+            "--allow-saved-commands",
+            "--no-spawn",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "--no-spawn must take priority over --allow-saved-commands"
+    );
+}
+
+#[test]
+fn default_state_still_replays_local_saved_commands() {
+    let marker = "NSR_LOCAL_COMMAND_MARKER";
+    let dir = tmpdir("local-default");
+    let state_dir = dir.join("state");
+    let app = state_dir.join("niri-session-restore");
+    std::fs::create_dir_all(&app).unwrap();
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = command_snapshot(&dir, marker);
+    std::fs::copy(&snapshot, app.join("session.json")).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_niri-session-restore"))
+        .args(["restore", "--timeout", "0", "--no-hooks"])
+        .env("NIRI_SOCKET", &socket)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", &state_dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains(marker)),
+        "local default state did not replay saved argv"
+    );
+}
+
+#[test]
+fn invalid_snapshot_is_rejected_before_ipc() {
+    let dir = tmpdir("invalid-snapshot");
+    let snapshot = dir.join("bad.json");
+    std::fs::write(
+        &snapshot,
+        br#"{"version": 2, "created_at": 0, "outputs": [], "windows": []}"#,
+    )
+    .unwrap();
+
+    let out = run_restore(
+        &dir,
+        Path::new("/tmp/nsr-no-such-niri.sock"),
+        &snapshot,
+        &[],
+    );
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("unsupported snapshot version"), "{stderr}");
+    assert!(!stderr.contains("cannot connect"), "{stderr}");
 }
