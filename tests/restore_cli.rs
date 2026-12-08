@@ -2102,3 +2102,44 @@ fn duplicate_windows_still_ambiguous_when_targets_collide() {
         "colliding duplicates were moved"
     );
 }
+
+#[test]
+fn duplicate_app_unique_titles_on_foreign_workspaces_are_matched() {
+    let dir = tmpdir("duplicate-title-fallback");
+    let mut live = fake();
+    live.workspaces = vec![
+        workspace_on(1, 1, "main", "eDP-1"),
+        workspace_on(2, 2, "other", "eDP-1"),
+        workspace_on(3, 3, "foreign", "eDP-1"),
+    ];
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "alpha", 3, 1, 1, 800, 600),
+        window(8, "kitty", "beta", 3, 2, 1, 800, 600),
+    ]);
+    let socket = start_fake(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_window(
+                Some("kitty"),
+                "alpha",
+                json!({"Name": {"name": "main", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+            saved_window(
+                Some("kitty"),
+                "beta",
+                json!({"Name": {"name": "other", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+        ]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--dry-run", "--no-hooks"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("ambiguous"),
+        "unique-title duplicates were rejected: {}",
+        text(&out.stderr)
+    );
+}

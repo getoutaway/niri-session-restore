@@ -1158,14 +1158,18 @@ fn pick_existing_at_target(
     let Some(target_workspace) = expected_workspace(&saved.workspace, workspaces, out_map) else {
         return Pick::Ambiguous;
     };
-    let exact: Vec<&Window> = candidates
-        .into_iter()
+    let exact: Vec<u64> = candidates
+        .iter()
         .filter(|window| {
             window.workspace_id == Some(target_workspace) && placement_matches(window, saved)
         })
+        .map(|window| window.id)
         .collect();
     match exact.len() {
-        1 => Pick::Match(exact[0].id),
+        1 => Pick::Match(exact[0]),
+        // A unique title is already a safe identifier even if the window is on a foreign
+        // workspace; the normal placement pass will move it to its saved target.
+        0 if candidates.len() == 1 => Pick::Match(candidates[0].id),
         _ => Pick::Ambiguous,
     }
 }
