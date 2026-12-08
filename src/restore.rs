@@ -13,6 +13,26 @@ use crate::niri::Niri;
 use crate::snapshot::{output_matches, OutputInfo, Placement, Snapshot, WinState, WsRef};
 use crate::util;
 
+#[derive(Clone, Debug)]
+struct MappedOutput {
+    name: String,
+    width: u32,
+    height: u32,
+    saved_width: u32,
+    saved_height: u32,
+}
+
+#[derive(Default)]
+struct OutputMap {
+    targets: HashMap<String, Option<MappedOutput>>,
+}
+
+enum Target<'a> {
+    Any,
+    Mapped(&'a MappedOutput),
+    Unavailable(String),
+}
+
 pub struct RestoreOpts {
     pub dry_run: bool,
     pub no_spawn: bool,
@@ -53,6 +73,14 @@ pub fn run(snap: &Snapshot, opts: &RestoreOpts) -> Result<()> {
     //    Waiting for the apps one by one would make the restore as slow as the sum of all
     //    their startup times, so waiting happens later, for all of them in parallel.
     for state in saved {
+        if let Target::Unavailable(output) = target_output(&state.workspace, &out_map) {
+            missing.push(format!(
+                "output {output} is unavailable or ambiguous for {}",
+                describe(&state)
+            ));
+            continue;
+        }
+
         match pick_existing(&cur_windows, &claimed, &state, false, &initial_ids) {
             Pick::Match(id) => {
                 claimed.insert(id);
@@ -211,7 +239,7 @@ struct VerifyReport {
 fn verify_and_repair(
     niri: &mut Niri,
     entries: &[Entry],
-    out_map: &HashMap<String, String>,
+    out_map: &OutputMap,
     opts: &RestoreOpts,
 ) -> Result<VerifyReport> {
     let mut report = VerifyReport::default();
@@ -335,7 +363,7 @@ fn drift_reason(
     window: &Window,
     entry: &Entry,
     workspaces: &[Workspace],
-    out_map: &HashMap<String, String>,
+    out_map: &OutputMap,
     single_tile_column: bool,
 ) -> Option<String> {
     if let Some(expected) = expected_workspace(&entry.saved.workspace, workspaces, out_map) {
@@ -376,22 +404,29 @@ fn drift_reason(
             }
         }
         Placement::Floating {
-            x,
-            y,
-            width,
-            height,
+            x: _,
+            y: _,
+            width: _,
+            height: _,
         } => {
             if !window.is_floating {
                 return Some("is tiled, expected floating".to_string());
             }
+            let Some((target_x, target_y, target_width, target_height)) =
+                adapted_floating(entry, out_map)
+            else {
+                return None;
+            };
             let (w, h) = window.layout.window_size;
-            if (w - width).abs() > 1 || (h - height).abs() > 1 {
-                return Some(format!("is {w}x{h}, expected {width}x{height}"));
+            if (w - target_width).abs() > 1 || (h - target_height).abs() > 1 {
+                return Some(format!(
+                    "is {w}x{h}, expected {target_width}x{target_height}"
+                ));
             }
             if let Some((actual_x, actual_y)) = window.layout.tile_pos_in_workspace_view {
-                if (actual_x - x).abs() > 2.0 || (actual_y - y).abs() > 2.0 {
+                if (actual_x - target_x).abs() > 2.0 || (actual_y - target_y).abs() > 2.0 {
                     return Some(format!(
-                        "is at ({actual_x:.0},{actual_y:.0}), expected ({x:.0},{y:.0})"
+                        "is at ({actual_x:.0},{actual_y:.0}), expected ({target_x:.0},{target_y:.0})"
                     ));
                 }
             }
@@ -405,13 +440,17 @@ fn drift_reason(
 fn expected_workspace(
     ws_ref: &WsRef,
     workspaces: &[Workspace],
-    out_map: &HashMap<String, String>,
+    out_map: &OutputMap,
 ) -> Option<u64> {
-    let target = target_output(ws_ref, out_map);
+    let target = match target_output(ws_ref, out_map) {
+        Target::Any => None,
+        Target::Mapped(mapped) => Some(mapped.name.as_str()),
+        Target::Unavailable(_) => return None,
+    };
     workspaces
         .iter()
         .find(|ws| {
-            let output_ok = match (&target, &ws.output) {
+            let output_ok = match (target, &ws.output) {
                 (Some(target), Some(output)) => target == output,
                 (Some(_), None) => false,
                 (None, _) => true,
@@ -434,7 +473,7 @@ fn place_groups(
     niri: &mut Niri,
     entries: &[Entry],
     only: &HashSet<u64>,
-    out_map: &HashMap<String, String>,
+    out_map: &OutputMap,
     opts: &RestoreOpts,
 ) -> Result<()> {
     let cur_windows = niri.windows()?;
@@ -468,7 +507,7 @@ fn place_group(
     cur_windows: &[Window],
     workspaces: &[Workspace],
     ws_output: &HashMap<u64, String>,
-    out_map: &HashMap<String, String>,
+    out_map: &OutputMap,
     opts: &RestoreOpts,
 ) -> Result<()> {
     let reference = workspace_reference(ws_ref);
@@ -479,9 +518,11 @@ fn place_group(
 
     // 1. Move every window to its workspace (and monitor first, if needed).
     for entry in group {
-        move_window_to_ws(
+        if !move_window_to_ws(
             niri, entry, cur_windows, workspaces, ws_output, out_map, false, opts,
-        );
+        ) {
+            return Ok(());
+        }
     }
 
     let tiled: Vec<&Entry> = group
@@ -509,7 +550,7 @@ fn place_group(
     }
 
     order_tiled(niri, &tiled, opts.verbose)?;
-    place_floating(niri, &floating)?;
+    place_floating(niri, &floating, out_map)?;
 
     Ok(())
 }
@@ -710,12 +751,23 @@ fn move_window_to_ws(
     windows: &[Window],
     workspaces: &[Workspace],
     ws_output: &HashMap<u64, String>,
-    out_map: &HashMap<String, String>,
+    out_map: &OutputMap,
     force_monitor: bool,
     opts: &RestoreOpts,
-) {
+) -> bool {
     let ws_ref = &entry.saved.workspace;
     let target = target_output(ws_ref, out_map);
+    let target_name = match &target {
+        Target::Unavailable(output) => {
+            eprintln!(
+                "warning: output {output} is unavailable or ambiguous; skipping window {}",
+                entry.id
+            );
+            return false;
+        }
+        Target::Mapped(mapped) => Some(mapped.name.clone()),
+        Target::Any => None,
+    };
     let reference = workspace_reference(ws_ref);
 
     let current_output = windows
@@ -725,7 +777,7 @@ fn move_window_to_ws(
         .and_then(|id| ws_output.get(&id))
         .cloned();
 
-    let on_target_monitor = match (&target, &current_output) {
+    let on_target_monitor = match (&target_name, &current_output) {
         (Some(target), Some(current)) => target == current,
         _ => false,
     };
@@ -740,20 +792,20 @@ fn move_window_to_ws(
         && current_ws.is_some()
         && current_ws == expected_workspace(ws_ref, workspaces, out_map)
     {
-        return;
+        return true;
     }
 
     if opts.dry_run {
-        if let Some(target) = &target {
+        if let Some(target) = &target_name {
             if !on_target_monitor {
                 println!("would move window {} to output {}", entry.id, target);
             }
         }
         println!("would move window {} to workspace {:?}", entry.id, reference);
-        return;
+        return true;
     }
 
-    if let Some(target) = &target {
+    if let Some(target) = &target_name {
         if force_monitor || !on_target_monitor {
             if let Err(err) = niri.action(Action::MoveWindowToMonitor {
                 id: Some(entry.id),
@@ -771,11 +823,12 @@ fn move_window_to_ws(
     }) {
         eprintln!("warning: cannot move window {} to its workspace: {err:#}", entry.id);
     }
+    true
 }
 
-fn place_floating(niri: &mut Niri, floating: &[&Entry]) -> Result<()> {
+fn place_floating(niri: &mut Niri, floating: &[&Entry], out_map: &OutputMap) -> Result<()> {
     for entry in floating {
-        let Placement::Floating { x, y, width, height } = entry.saved.placement else {
+        let Some((x, y, width, height)) = adapted_floating(entry, out_map) else {
             continue;
         };
         act(
@@ -802,6 +855,46 @@ fn place_floating(niri: &mut Niri, floating: &[&Entry]) -> Result<()> {
         place_floating_at(niri, entry.id, x, y)?;
     }
     Ok(())
+}
+
+/// Adapt saved logical floating geometry to the current output size. Coordinates and size
+/// scale proportionally, then clamp to the available area; a smaller monitor never hides
+/// the window outside the viewport.
+fn adapted_floating(entry: &Entry, out_map: &OutputMap) -> Option<(f64, f64, i32, i32)> {
+    let Placement::Floating {
+        x,
+        y,
+        width,
+        height,
+    } = entry.saved.placement
+    else {
+        return None;
+    };
+    let mapped = match target_output(&entry.saved.workspace, out_map) {
+        Target::Any => return Some((x, y, width, height)),
+        Target::Mapped(mapped) => mapped,
+        Target::Unavailable(_) => return None,
+    };
+
+    let (mut target_width, mut target_height) = (width, height);
+    let (mut target_x, mut target_y) = (x, y);
+    if mapped.saved_width > 0 && mapped.saved_height > 0 && mapped.width > 0 && mapped.height > 0
+    {
+        let sx = mapped.width as f64 / mapped.saved_width as f64;
+        let sy = mapped.height as f64 / mapped.saved_height as f64;
+        target_width = ((width as f64 * sx).round() as i32).max(1);
+        target_height = ((height as f64 * sy).round() as i32).max(1);
+        target_x *= sx;
+        target_y *= sy;
+    }
+
+    let max_width = mapped.width.max(1) as i32;
+    let max_height = mapped.height.max(1) as i32;
+    target_width = target_width.clamp(1, max_width);
+    target_height = target_height.clamp(1, max_height);
+    target_x = target_x.clamp(0.0, (max_width - target_width).max(0) as f64);
+    target_y = target_y.clamp(0.0, (max_height - target_height).max(0) as f64);
+    Some((target_x, target_y, target_width, target_height))
 }
 
 /// Move a floating window to the saved tile position.
@@ -1054,31 +1147,92 @@ fn workspace_reference(ws: &WsRef) -> WorkspaceReferenceArg {
     }
 }
 
-fn target_output(ws: &WsRef, out_map: &HashMap<String, String>) -> Option<String> {
+fn target_output<'a>(ws: &WsRef, out_map: &'a OutputMap) -> Target<'a> {
     let name = match ws {
-        WsRef::Name { output, .. } => output.as_ref()?,
-        WsRef::Index { output, .. } => output.as_ref()?,
+        WsRef::Name { output, .. } => output.as_deref(),
+        WsRef::Index { output, .. } => output.as_deref(),
     };
-    Some(out_map.get(name).cloned().unwrap_or_else(|| name.clone()))
+    let Some(name) = name else {
+        return Target::Any;
+    };
+    match out_map.targets.get(name) {
+        Some(Some(mapped)) => Target::Mapped(mapped),
+        _ => Target::Unavailable(name.to_string()),
+    }
 }
 
-fn build_output_map(
-    saved: &[OutputInfo],
-    current: &HashMap<String, Output>,
-) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+fn build_output_map(saved: &[OutputInfo], current: &HashMap<String, Output>) -> OutputMap {
+    let mut targets: HashMap<String, Option<MappedOutput>> = saved
+        .iter()
+        .map(|info| (info.name.clone(), None))
+        .collect();
+    let mut used: HashSet<String> = HashSet::new();
+
+    // Exact connector names win first, but only when the identity does not contradict them.
     for info in saved {
-        if current.contains_key(&info.name) {
-            map.insert(info.name.clone(), info.name.clone());
-        }
-        if let Some((name, _)) = current
-            .iter()
-            .find(|(_, output)| output_matches(info, output))
-        {
-            map.insert(info.name.clone(), name.clone());
+        if let Some(output) = current.get(&info.name) {
+            if output_identity_matches(info, output) {
+                targets.insert(info.name.clone(), Some(mapped_output(info, output)));
+                used.insert(output.name.clone());
+            }
         }
     }
-    map
+
+    // Otherwise a renamed connector needs a mutually unique identity match. Count how
+    // many unresolved saved outputs can use each remaining connector; assign only when
+    // both sides have exactly one candidate. Never fall back to snapshot order.
+    let unresolved: Vec<&OutputInfo> = saved
+        .iter()
+        .filter(|info| {
+            targets
+                .get(&info.name)
+                .and_then(|target| target.as_ref())
+                .is_none()
+        })
+        .collect();
+    let mut candidates: Vec<(&OutputInfo, Vec<&Output>)> = Vec::new();
+    let mut current_usage: HashMap<String, usize> = HashMap::new();
+    for info in unresolved {
+        let available: Vec<&Output> = current
+            .values()
+            .filter(|output| {
+                !used.contains(&output.name) && output_identity_matches(info, output)
+            })
+            .collect();
+        for output in &available {
+            *current_usage.entry(output.name.clone()).or_default() += 1;
+        }
+        candidates.push((info, available));
+    }
+    for (info, available) in candidates {
+        if available.len() == 1 && current_usage.get(&available[0].name).copied() == Some(1) {
+            targets.insert(
+                info.name.clone(),
+                Some(mapped_output(info, available[0])),
+            );
+        }
+    }
+
+    OutputMap { targets }
+}
+
+fn output_identity_matches(saved: &OutputInfo, current: &Output) -> bool {
+    current.logical.is_some() && output_matches(saved, current)
+}
+
+fn mapped_output(saved: &OutputInfo, current: &Output) -> MappedOutput {
+    let (width, height) = current
+        .logical
+        .as_ref()
+        .map(|logical| (logical.width, logical.height))
+        .unwrap_or((0, 0));
+    MappedOutput {
+        name: current.name.clone(),
+        width,
+        height,
+        saved_width: saved.width,
+        saved_height: saved.height,
+    }
 }
 
 fn workspace_outputs(workspaces: &[Workspace]) -> HashMap<u64, String> {
@@ -1099,7 +1253,48 @@ fn window_workspace(niri: &mut Niri, id: u64) -> Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use niri_ipc::{Window, WindowLayout};
+    use niri_ipc::{LogicalOutput, Output as NiriOutput, Transform, Window, WindowLayout};
+
+    fn output_info(name: &str, serial: Option<&str>) -> OutputInfo {
+        OutputInfo {
+            name: name.to_string(),
+            make: "Fake".to_string(),
+            model: "Same".to_string(),
+            serial: serial.map(str::to_string),
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    fn current_output(name: &str, serial: Option<&str>) -> NiriOutput {
+        NiriOutput {
+            name: name.to_string(),
+            make: "Fake".to_string(),
+            model: "Same".to_string(),
+            serial: serial.map(str::to_string),
+            physical_size: None,
+            modes: Vec::new(),
+            current_mode: None,
+            is_custom_mode: false,
+            vrr_supported: false,
+            vrr_enabled: false,
+            logical: Some(LogicalOutput {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                transform: Transform::Normal,
+            }),
+        }
+    }
+
+    fn mapped_name(map: &OutputMap, saved: &str) -> Option<String> {
+        map.targets
+            .get(saved)
+            .and_then(|target| target.as_ref())
+            .map(|mapped| mapped.name.clone())
+    }
 
     fn window(id: u64, app: Option<&str>, title: &str) -> Window {
         Window {
@@ -1236,5 +1431,98 @@ mod tests {
             &HashSet::new(),
         );
         assert!(matches!(pick, Pick::Match(1)));
+    }
+
+    fn output_map(
+        saved: Vec<OutputInfo>,
+        current: Vec<NiriOutput>,
+    ) -> OutputMap {
+        let current: HashMap<String, NiriOutput> = current
+            .into_iter()
+            .map(|output| (output.name.clone(), output))
+            .collect();
+        build_output_map(&saved, &current)
+    }
+
+    #[test]
+    fn exact_connector_wins_when_identity_matches() {
+        let map = output_map(
+            vec![output_info("DP-1", None)],
+            vec![
+                current_output("DP-1", None),
+                current_output("DP-2", None),
+            ],
+        );
+        assert_eq!(mapped_name(&map, "DP-1").as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn unique_model_renames_single_output() {
+        let map = output_map(
+            vec![output_info("eDP-1", None)],
+            vec![current_output("DP-2", None)],
+        );
+        assert_eq!(mapped_name(&map, "eDP-1").as_deref(), Some("DP-2"));
+    }
+
+    #[test]
+    fn unique_serial_renames_output() {
+        let map = output_map(
+            vec![output_info("eDP-1", Some("SERIAL-1"))],
+            vec![current_output("DP-3", Some("SERIAL-1"))],
+        );
+        assert_eq!(mapped_name(&map, "eDP-1").as_deref(), Some("DP-3"));
+    }
+
+    #[test]
+    fn serial_identity_survives_model_string_change() {
+        let mut current = current_output("DP-3", Some("SERIAL-1"));
+        current.model = "Changed".to_string();
+        let map = output_map(vec![output_info("eDP-1", Some("SERIAL-1"))], vec![current]);
+        assert_eq!(mapped_name(&map, "eDP-1").as_deref(), Some("DP-3"));
+    }
+
+    #[test]
+    fn two_identical_outputs_without_serial_are_unresolved() {
+        let map = output_map(
+            vec![output_info("A", None), output_info("B", None)],
+            vec![current_output("C", None), current_output("D", None)],
+        );
+        assert!(mapped_name(&map, "A").is_none());
+        assert!(mapped_name(&map, "B").is_none());
+    }
+
+    #[test]
+    fn contradicting_exact_connector_is_not_used() {
+        let map = output_map(
+            vec![output_info("DP-1", Some("A"))],
+            vec![
+                current_output("DP-1", Some("B")),
+                current_output("DP-2", Some("A")),
+            ],
+        );
+        assert_eq!(mapped_name(&map, "DP-1").as_deref(), Some("DP-2"));
+    }
+
+    #[test]
+    fn two_saved_identical_outputs_one_current_stay_unresolved() {
+        let map = output_map(
+            vec![output_info("A", None), output_info("B", None)],
+            vec![current_output("C", None)],
+        );
+        assert!(mapped_name(&map, "A").is_none());
+        assert!(mapped_name(&map, "B").is_none());
+    }
+
+    #[test]
+    fn mixed_serial_overlap_stays_unresolved_in_both_orders() {
+        for saved in [
+            vec![output_info("A", Some("S")), output_info("B", None)],
+            vec![output_info("B", None), output_info("A", Some("S"))],
+        ] {
+            let map = output_map(saved, vec![current_output("C", Some("S"))]);
+            assert!(mapped_name(&map, "A").is_none());
+            assert!(mapped_name(&map, "B").is_none());
+        }
     }
 }

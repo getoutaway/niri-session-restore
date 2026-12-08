@@ -54,12 +54,33 @@ fn window(id: u64, app: &str, title: &str, ws: u64, col: usize, tile: usize, w: 
     }
 }
 
+fn floating_window(
+    id: u64,
+    app: &str,
+    title: &str,
+    ws: u64,
+    x: f64,
+    y: f64,
+    w: i32,
+    h: i32,
+) -> Window {
+    let mut window = window(id, app, title, ws, 1, 1, w, h);
+    window.is_floating = true;
+    window.layout.pos_in_scrolling_layout = None;
+    window.layout.tile_pos_in_workspace_view = Some((x, y));
+    window
+}
+
 fn workspace(id: u64, idx: u8, name: &str) -> Workspace {
+    workspace_on(id, idx, name, "eDP-1")
+}
+
+fn workspace_on(id: u64, idx: u8, name: &str, output: &str) -> Workspace {
     Workspace {
         id,
         idx,
         name: Some(name.to_string()),
-        output: Some("eDP-1".to_string()),
+        output: Some(output.to_string()),
         is_urgent: false,
         is_active: true,
         is_focused: true,
@@ -68,22 +89,34 @@ fn workspace(id: u64, idx: u8, name: &str) -> Workspace {
 }
 
 fn output() -> NiriOutput {
+    output_named("eDP-1", "Fake", "Panel", None, 1920, 1080, true)
+}
+
+fn output_named(
+    name: &str,
+    make: &str,
+    model: &str,
+    serial: Option<&str>,
+    width: u32,
+    height: u32,
+    enabled: bool,
+) -> NiriOutput {
     NiriOutput {
-        name: "eDP-1".to_string(),
-        make: "Fake".to_string(),
-        model: "Panel".to_string(),
-        serial: None,
+        name: name.to_string(),
+        make: make.to_string(),
+        model: model.to_string(),
+        serial: serial.map(str::to_string),
         physical_size: None,
         modes: Vec::new(),
         current_mode: None,
         is_custom_mode: false,
         vrr_supported: false,
         vrr_enabled: false,
-        logical: Some(LogicalOutput {
+        logical: enabled.then_some(LogicalOutput {
             x: 0,
             y: 0,
-            width: 1920,
-            height: 1080,
+            width,
+            height,
             scale: 1.0,
             transform: Transform::Normal,
         }),
@@ -181,18 +214,26 @@ fn saved_tiled(app: &str, title: &str, col: usize, tile: usize, w: i32, h: i32) 
 }
 
 fn write_snapshot(dir: &Path, windows: Value) -> PathBuf {
-    let path = dir.join("session.json");
-    let snapshot = json!({
-        "version": 1,
-        "created_at": 0,
-        "outputs": [{
+    write_snapshot_with_outputs(
+        dir,
+        json!([{
             "name": "eDP-1",
             "make": "Fake",
             "model": "Panel",
             "serial": null,
             "width": 1920,
             "height": 1080
-        }],
+        }]),
+        windows,
+    )
+}
+
+fn write_snapshot_with_outputs(dir: &Path, outputs: Value, windows: Value) -> PathBuf {
+    let path = dir.join("session.json");
+    let snapshot = json!({
+        "version": 1,
+        "created_at": 0,
+        "outputs": outputs,
         "windows": windows
     });
     std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -1126,5 +1167,253 @@ fn unnoticeable_expel_stops_column_ordering() {
         text(&out.stderr).contains("share a column"),
         "missing error text: {}",
         text(&out.stderr)
+    );
+}
+
+#[test]
+fn renamed_unique_output_is_used() {
+    let dir = tmpdir("renamed-output");
+    let mut live = fake();
+    live.outputs = HashMap::from([
+        (
+            "DP-1".to_string(),
+            output_named("DP-1", "Fake", "Other", None, 1920, 1080, true),
+        ),
+        (
+            "DP-2".to_string(),
+            output_named("DP-2", "Fake", "Panel", None, 1920, 1080, true),
+        ),
+    ]);
+    live.workspaces = vec![
+        workspace_on(1, 1, "main", "DP-2"),
+        workspace_on(2, 2, "other", "DP-1"),
+    ];
+    live.windows = Mutex::new(vec![window(7, "kitty", "term", 2, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let outputs = json!([{
+        "name": "eDP-1", "make": "Fake", "model": "Panel", "serial": null,
+        "width": 1920, "height": 1080
+    }]);
+    let snapshot = write_snapshot_with_outputs(
+        &dir,
+        outputs,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success(), "static fake cannot complete the move");
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|action| action.contains("output: \"DP-2\"")),
+        "the renamed output was not targeted: {actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.contains("output: \"eDP-1\"")),
+        "the stale output name was used: {actions:?}"
+    );
+}
+
+#[test]
+fn ambiguous_identical_outputs_do_not_move_windows() {
+    let dir = tmpdir("ambiguous-outputs");
+    let mut live = fake();
+    live.outputs = HashMap::from([
+        (
+            "A".to_string(),
+            output_named("A", "Fake", "Same", None, 1920, 1080, true),
+        ),
+        (
+            "B".to_string(),
+            output_named("B", "Fake", "Same", None, 1920, 1080, true),
+        ),
+    ]);
+    live.workspaces = vec![
+        workspace_on(1, 1, "main", "A"),
+        workspace_on(2, 2, "other", "B"),
+    ];
+    live.windows = Mutex::new(vec![window(7, "kitty", "term", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let outputs = json!([{
+        "name": "eDP-1", "make": "Fake", "model": "Same", "serial": null,
+        "width": 1920, "height": 1080
+    }]);
+    let snapshot = write_snapshot_with_outputs(
+        &dir,
+        outputs,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.contains("MoveWindowToMonitor")
+                || action.contains("MoveWindowToWorkspace")),
+        "ambiguous output caused a move: {actions:?}"
+    );
+}
+
+#[test]
+fn disconnected_output_does_not_move_windows() {
+    let dir = tmpdir("disconnected-output");
+    let mut live = fake();
+    live.outputs = HashMap::new();
+    live.workspaces = Vec::new();
+    live.windows = Mutex::new(vec![window(7, "kitty", "term", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.contains("MoveWindowToMonitor")
+                || action.contains("MoveWindowToWorkspace")),
+        "disconnected output caused a move: {actions:?}"
+    );
+}
+
+#[test]
+fn reduced_logical_viewport_adapts_floating_geometry() {
+    let dir = tmpdir("reduced-viewport");
+    let mut live = fake();
+    live.outputs = HashMap::from([(
+        "eDP-1".to_string(),
+        output_named("eDP-1", "Fake", "Panel", None, 1280, 720, true),
+    )]);
+    live.workspaces = vec![workspace(1, 1, "main")];
+    live.windows = Mutex::new(vec![floating_window(7, "kitty", "term", 1, 880.0, 453.0, 400, 267)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Floating": {"x": 1500.0, "y": 700.0, "width": 600, "height": 400}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("layout verified:"));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("SetFixed(400)")),
+        "adapted width was not applied: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action.contains("SetFixed(267)")),
+        "adapted height was not applied: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action.contains("SetFixed(880")),
+        "adapted x was not applied: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action.contains("SetFixed(453")),
+        "adapted y was not applied: {actions:?}"
+    );
+}
+
+#[test]
+fn disabled_output_does_not_move_windows() {
+    let dir = tmpdir("disabled-output");
+    let mut live = fake();
+    live.outputs = HashMap::from([(
+        "eDP-1".to_string(),
+        output_named("eDP-1", "Fake", "Panel", None, 1920, 1080, false),
+    )]);
+    live.workspaces = vec![workspace(1, 1, "main")];
+    live.windows = Mutex::new(vec![window(7, "kitty", "term", 1, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success());
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.contains("MoveWindowToMonitor")
+                || action.contains("MoveWindowToWorkspace")),
+        "disabled output caused a move: {actions:?}"
+    );
+}
+
+#[test]
+fn unavailable_output_skips_spawn_for_missing_window() {
+    let dir = tmpdir("unavailable-spawn");
+    let mut live = fake();
+    live.outputs = HashMap::new();
+    live.workspaces = Vec::new();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let marker = "NSR_UNAVAILABLE_SPAWN_MARKER";
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("late-app"),
+            "late",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+    // Add an explicit argv so the old spawn path would have used it.
+    let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+    value["windows"][0]["cmdline"] = json!(["/bin/true", marker]);
+    std::fs::write(&snapshot, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("unavailable or ambiguous"), "{stderr}");
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "spawn happened despite an unavailable output"
     );
 }

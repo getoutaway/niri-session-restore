@@ -235,13 +235,11 @@ fn ws_ref(ws: &Workspace) -> WsRef {
 }
 
 pub fn output_matches(saved: &OutputInfo, current: &Output) -> bool {
-    if saved.make != current.make || saved.model != current.model {
-        return false;
+    // A known serial is the strongest identity; make/model strings may change with drivers.
+    if saved.serial.is_some() && current.serial.is_some() {
+        return saved.serial == current.serial;
     }
-    match (&saved.serial, &current.serial) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
+    saved.make == current.make && saved.model == current.model
 }
 
 pub fn state_dir() -> PathBuf {
