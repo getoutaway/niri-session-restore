@@ -163,6 +163,9 @@ mv -f "$BIN_DIR/.niri-session-restore.rollback" "$BIN_DIR/niri-session-restore"
 The snapshot and configuration live outside the binary and survive an upgrade.
 Check `status` and `restore --dry-run` before a normal restore. Snapshot format is
 `version=1`; there is no migration, and future formats are not guaranteed.
+Upgrading does not change permissions of existing state files: on older installs,
+check that the state directory is mode 0700 and owned regular `session.json` and
+`hooks.log` files are mode 0600 before using them.
 
 ## Uninstall and cleanup
 
