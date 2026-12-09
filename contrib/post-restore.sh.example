@@ -1,13 +1,22 @@
 #!/bin/sh
+# niri-session-restore post-hook: runs in the background after a successful restore.
 #
+# Installation:
 #   mkdir -p ~/.config/niri-session-restore
 #   cp post-restore.sh.example ~/.config/niri-session-restore/post-restore.sh
 #   chmod +x ~/.config/niri-session-restore/post-restore.sh
 #
+# Everything printed here goes to $XDG_STATE_HOME/niri-session-restore/hooks.log.
+# The script must not block restore: it starts after the layout is in place,
+# and restore does not wait for it.
 
+# Example without root, sudo, or VPN: just a note in hooks.log.
 printf 'niri-session-restore: layout restored at %s\n' "$(date -Is)"
 
+# User service (if needed):
 # systemctl --user start my-session.service &
 
+# Notification, if libnotify is installed:
+# command -v notify-send >/dev/null && notify-send "niri-session-restore" "layout restored"
 
 wait

@@ -1,7 +1,13 @@
+# Noctalia v5: save the niri layout on logout/reboot.
+# Place this file in ~/.config/noctalia/ (any *.toml is picked up).
+# No plugin is needed: hooks are plain shell commands.
 
 [hooks]
 logging_out   = "niri-session-restore save"
 rebooting     = "niri-session-restore save"
 shutting_down = "niri-session-restore save"
 
+# Optional: restore right after the shell starts.
+# Careful: apps that start on their own (autostart) may open twice;
+# prefer keeping restore on a hotkey.
 # started = "niri-session-restore restore"

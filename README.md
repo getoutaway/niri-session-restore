@@ -37,7 +37,6 @@ restored 12 window(s)
 - `python3` and the `niri` CLI in `PATH` only for the optional `tools/check-layout.py`.
 - `gio` (GLib) for `.desktop` entries using `DBusActivatable`, `Path`, or `Terminal`; D-Bus activation also needs a session bus.
 
-
 ## Quick start
 
 From an already cloned checkout (assuming `~/.local/bin` is in `PATH`):
@@ -206,7 +205,32 @@ rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/niri-session-restore"
 
 - **Noctalia v5**: save on logout via `noctalia/99-session-restore.toml`
   (`logging_out`, `rebooting`, `shutting_down`); see `contrib/noctalia-hooks.toml`.
-- **Periodic autosave**: systemd user timer for `niri-session-restore save`.
+- **Periodic autosave**: a systemd user timer for `niri-session-restore save`:
+
+  ```ini
+  # ~/.config/systemd/user/niri-session-restore-save.timer
+  [Unit]
+  Description=Periodic niri layout save
+
+  [Timer]
+  OnBootSec=2min
+  OnUnitActiveSec=5min
+
+  [Install]
+  WantedBy=timers.target
+  ```
+
+  ```ini
+  # ~/.config/systemd/user/niri-session-restore-save.service
+  [Service]
+  Type=oneshot
+  ExecStart=%h/.local/bin/niri-session-restore save
+  ```
+
+  ```sh
+  systemctl --user enable --now niri-session-restore-save.timer
+  ```
+
 - **Layout check**: `tools/check-layout.py` exits `0` (match), `1` (differences),
   or `2` (snapshot or niri IPC unavailable).
 

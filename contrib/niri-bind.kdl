@@ -1,6 +1,13 @@
+// niri: key bindings for niri-session-restore.
+// This is a complete block for a config.kdl that has no binds { } yet.
+// If binds already exists, copy only the two Mod+Shift+R/S entries into it
+// and do not create a second binds block: niri validate rejects duplicate nodes.
+// The shortcuts must be unique.
 
 binds {
+    // Restore the saved layout (launches missing applications).
     Mod+Shift+R { spawn-sh "niri-session-restore restore"; }
 
+    // Save the current layout.
     Mod+Shift+S { spawn-sh "niri-session-restore save"; }
 }
