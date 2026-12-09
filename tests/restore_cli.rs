@@ -2027,25 +2027,33 @@ fn preplaced_duplicate_windows_are_idempotent() {
     live.workspaces = vec![
         workspace_on(1, 1, "main", "eDP-1"),
         workspace_on(2, 2, "other", "eDP-1"),
+        workspace_on(3, 3, "third", "eDP-1"),
     ];
     live.windows = Mutex::new(vec![
-        window(7, "kitty", "~", 1, 1, 1, 800, 600),
-        window(8, "kitty", "~", 2, 1, 1, 800, 600),
+        window(7, "org.example.Editor", "Untitled", 1, 1, 1, 800, 600),
+        window(8, "org.example.Editor", "Untitled", 2, 1, 1, 800, 600),
+        window(9, "org.example.Editor", "Untitled", 3, 1, 1, 800, 600),
     ]);
     let socket = start_fake(&dir, live);
     let snapshot = write_snapshot(
         &dir,
         json!([
             saved_window(
-                Some("kitty"),
-                "~",
+                Some("org.example.Editor"),
+                "Untitled",
                 json!({"Name": {"name": "main", "output": "eDP-1"}}),
                 json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
             ),
             saved_window(
-                Some("kitty"),
-                "~",
+                Some("org.example.Editor"),
+                "Untitled",
                 json!({"Name": {"name": "other", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+            saved_window(
+                Some("org.example.Editor"),
+                "Untitled",
+                json!({"Name": {"name": "third", "output": "eDP-1"}}),
                 json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
             ),
         ]),
