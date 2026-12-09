@@ -53,7 +53,7 @@ fn is_runnable(path: &Path) -> bool {
     }
 }
 
-/// Start every hook detached and return immediately.
+/// Schedule every hook in the background and return without waiting for completion.
 pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Result<()> {
     if jobs.is_empty() {
         return Ok(());
@@ -86,23 +86,28 @@ pub fn run(jobs: &[String], dry_run: bool, log_override: Option<&Path>) -> Resul
             None => (Stdio::null(), Stdio::null()),
         };
         // A hook is a shell snippet, so run it through `sh -c`. The trailing `&` plus
-        // immediate exit of the intermediate shell detaches it: the restore finishes
+        // immediate exit of the intermediate shell lets restore finish
         // (and the hotkey returns) while the tunnel is still coming up. The log fd is
         // inherited directly; the pathname is never reopened by the shell.
         let wrapped = format!(
-            "printf '=== %s\\n' \"$(date -Is)\"; ( {job} ) </dev/null &"
+            "printf '=== %s\\n' \"$(date -Is)\"; ( ( {job} ); code=$?; if [ \"$code\" -ne 0 ]; then printf 'post-hook exit status: %s\\n' \"$code\" >&2; fi ) </dev/null &"
         );
-        std::process::Command::new("sh")
+        let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(&wrapped)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
             .status()
-            .with_context(|| format!("cannot start post-hook #{number}"))?;
-        println!("post-hook #{number} started in background");
+            .with_context(|| format!("cannot schedule post-hook #{number}"))?;
+        if !status.success() {
+            bail!("cannot schedule post-hook #{number}: shell exited with {status}");
+        }
+        println!("post-hook #{number} scheduled in background");
     }
-    println!("hook log: {}", log.display());
+    if log_file.is_some() {
+        println!("hook log: {}", log.display());
+    }
 
     Ok(())
 }

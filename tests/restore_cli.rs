@@ -96,6 +96,22 @@ fn output() -> NiriOutput {
     output_named("eDP-1", "Fake", "Panel", None, 1920, 1080, true)
 }
 
+fn output_scaled(
+    name: &str,
+    make: &str,
+    model: &str,
+    serial: Option<&str>,
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> NiriOutput {
+    let mut output = output_named(name, make, model, serial, width, height, true);
+    if let Some(logical) = output.logical.as_mut() {
+        logical.scale = scale;
+    }
+    output
+}
+
 fn output_named(
     name: &str,
     make: &str,
@@ -315,6 +331,17 @@ fn text(bytes: &[u8]) -> String {
 
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn gio_available() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        std::fs::metadata(dir.join("gio"))
+            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
 }
 
 fn wait_for_log(path: &Path, needle: &str) -> bool {
@@ -637,6 +664,95 @@ fn hook_log_hardlink_is_not_modified() {
     assert!(wait_for_marker(&marker), "hooks must still run without a usable log");
     assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
     assert_eq!(mode(&victim), 0o644);
+}
+
+#[test]
+fn failed_hook_wrapper_does_not_report_started() {
+    let dir = tmpdir("hook-shell-error");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let out = run_restore(&dir, &socket, &snapshot, &["--post-hook", "("]);
+
+    assert!(!out.status.success(), "invalid shell syntax must fail");
+    assert!(!text(&out.stdout).contains("started in background"));
+    assert!(text(&out.stderr).contains("cannot schedule post-hook"));
+}
+
+#[test]
+fn unwritable_hook_log_reports_discarded_output_without_log_path() {
+    let dir = tmpdir("hook-no-log");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let marker = dir.join("hook-ran");
+    let log = dir.join("hooks.log");
+    symlink(dir.join("missing-target"), &log).unwrap();
+    let hook = format!("touch {}", marker.display());
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--post-hook", &hook, "--hook-log", log.to_str().unwrap()],
+    );
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(wait_for_marker(&marker), "hook must still run");
+    assert!(!text(&out.stdout).contains("hook log:"));
+    assert!(text(&out.stderr).contains("hook output is discarded"));
+}
+
+#[test]
+fn configured_script_and_cli_hooks_run_but_dry_run_and_no_hooks_skip_them() {
+    let dir = tmpdir("hook-sources");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let config = dir.join("config/niri-session-restore");
+    std::fs::create_dir_all(&config).unwrap();
+    let script_marker = dir.join("script-ran");
+    let script = config.join("post-restore.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", script_marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let first = dir.join("cli-one");
+    let second = dir.join("cli-two");
+    let first_hook = format!("touch {}", first.display());
+    let second_hook = format!("touch {}", second.display());
+    let args = ["--post-hook", &first_hook, "--post-hook", &second_hook];
+
+    let dry = run_restore(&dir, &socket, &snapshot, &["--dry-run", "--post-hook", &first_hook]);
+    assert!(dry.status.success());
+    assert!(text(&dry.stdout).contains("would run 2 post-hook(s)"));
+    assert!(!script_marker.exists() && !first.exists());
+
+    let disabled = run_restore(&dir, &socket, &snapshot, &["--no-hooks", "--post-hook", &first_hook]);
+    assert!(disabled.status.success());
+    assert!(!script_marker.exists() && !first.exists());
+
+    let out = run_restore(&dir, &socket, &snapshot, &args);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("post-hook #1 scheduled"));
+    assert!(text(&out.stdout).contains("post-hook #2 scheduled"));
+    assert!(text(&out.stdout).contains("post-hook #3 scheduled"));
+    for marker in [&script_marker, &first, &second] {
+        assert!(wait_for_marker(marker), "missing marker: {}", marker.display());
+    }
+}
+
+#[test]
+fn failed_background_hook_is_reported_only_in_log() {
+    let dir = tmpdir("hook-async-failure");
+    let socket = start_fake(&dir, fake());
+    let snapshot = write_snapshot(&dir, json!([saved_tiled("kitty", "term", 1, 1, 800, 600)]));
+    let log = dir.join("state/niri-session-restore/hooks.log");
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--post-hook", "echo hook-failed >&2; exit 7"],
+    );
+
+    assert!(out.status.success(), "background exit cannot change restore status");
+    assert!(text(&out.stdout).contains("scheduled in background"));
+    assert!(wait_for_log(&log, "hook-failed"));
+    assert!(wait_for_log(&log, "post-hook exit status: 7"));
 }
 
 #[test]
@@ -2149,5 +2265,393 @@ fn duplicate_app_unique_titles_on_foreign_workspaces_are_matched() {
         !text(&out.stderr).contains("ambiguous"),
         "unique-title duplicates were rejected: {}",
         text(&out.stderr)
+    );
+}
+
+#[test]
+fn dbus_activatable_desktop_without_exec_is_spawned() {
+    let dir = tmpdir("desktop-dbus");
+    let user_data = dir.join("user");
+    write_desktop(
+        &user_data,
+        "org.example.App",
+        "[Desktop Entry]\nType=Application\nName=Example App\nDBusActivatable=true\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("org.example.App"),
+        "org.example.App",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[("XDG_DATA_HOME", user_data.to_str().unwrap())],
+    );
+    assert!(!out.status.success(), "no window appeared, so restore must fail");
+    let actions = state.actions.lock().unwrap();
+    if gio_available() {
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.contains("gio") && action.contains("org.example.App.desktop")),
+            "DBusActivatable entry was not launched through gio: {actions:?}"
+        );
+    } else {
+        assert!(
+            !actions.iter().any(|action| action.contains("SpawnSh")),
+            "missing gio still spawned a command"
+        );
+        assert!(
+            text(&out.stderr).contains("requires the gio launcher"),
+            "stderr: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn dbus_activatable_without_gio_reports_explicit_error() {
+    let dir = tmpdir("desktop-dbus-no-gio");
+    let user_data = dir.join("user");
+    write_desktop(
+        &user_data,
+        "org.example.NoGio",
+        "[Desktop Entry]\nType=Application\nName=No Gio\nDBusActivatable=true\n",
+    );
+    let empty_path = dir.join("no-gio-bin");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("org.example.NoGio"),
+        "no-gio",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("PATH", empty_path.to_str().unwrap()),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("requires the gio launcher"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "no-gio DBus entry was spawned"
+    );
+}
+
+#[test]
+fn dbus_activatable_is_blocked_for_untrusted_file() {
+    let dir = tmpdir("desktop-dbus-untrusted");
+    let user_data = dir.join("user");
+    write_desktop(
+        &user_data,
+        "org.example.Untrusted",
+        "[Desktop Entry]\nType=Application\nName=Example Untrusted\nDBusActivatable=true\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("org.example.Untrusted"),
+        "org.example.Untrusted",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks"],
+        &[("XDG_DATA_HOME", user_data.to_str().unwrap())],
+    );
+    assert!(out.status.success(), "foreign file without opt-in stays no-spawn");
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "untrusted --file launched a desktop entry"
+    );
+}
+
+#[test]
+fn missing_try_exec_desktop_is_not_spawned() {
+    let dir = tmpdir("desktop-tryexec");
+    let user_data = dir.join("user");
+    write_desktop(
+        &user_data,
+        "try-app",
+        "[Desktop Entry]\nName=Try App\nTryExec=/definitely/not/here\nExec=/bin/echo TRY_MARKER\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_window(
+        Some("try-app"),
+        "try",
+        json!({"Name": {"name": "main", "output": "eDP-1"}}),
+        json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[("XDG_DATA_HOME", user_data.to_str().unwrap())],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("TryExec"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "entry with missing TryExec was spawned"
+    );
+}
+
+#[test]
+fn named_workspace_reindex_is_matched_by_name() {
+    let dir = tmpdir("named-reindex");
+    let mut live = fake();
+    live.workspaces = vec![
+        workspace_on(1, 7, "main", "eDP-1"),
+        workspace_on(2, 1, "other", "eDP-1"),
+    ];
+    live.windows = Mutex::new(vec![window(7, "kitty", "term", 2, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success(), "static fake cannot complete the move");
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("reference: Name(\"main\")")),
+        "named workspace was not used after reindex"
+    );
+}
+
+#[test]
+fn two_identical_outputs_unique_serials_are_mapped() {
+    let dir = tmpdir("outputs-unique-serial");
+    let mut live = fake();
+    live.outputs = HashMap::from([
+        (
+            "C".to_string(),
+            output_named("C", "Fake", "Same", Some("S2"), 1920, 1080, true),
+        ),
+        (
+            "D".to_string(),
+            output_named("D", "Fake", "Same", Some("S1"), 1920, 1080, true),
+        ),
+    ]);
+    live.workspaces = vec![
+        workspace_on(1, 1, "main", "D"),
+        workspace_on(2, 2, "other", "C"),
+    ];
+    live.windows = Mutex::new(vec![
+        window(7, "kitty", "alpha", 2, 1, 1, 800, 600),
+        window(8, "kitty", "beta", 1, 1, 1, 800, 600),
+    ]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let outputs = json!([
+        {
+            "name": "A", "make": "Fake", "model": "Same", "serial": "S1",
+            "width": 1920, "height": 1080
+        },
+        {
+            "name": "B", "make": "Fake", "model": "Same", "serial": "S2",
+            "width": 1920, "height": 1080
+        }
+    ]);
+    let snapshot = write_snapshot_with_outputs(
+        &dir,
+        outputs,
+        json!([
+            saved_window(
+                Some("kitty"),
+                "alpha",
+                json!({"Name": {"name": "main", "output": "A"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+            saved_window(
+                Some("kitty"),
+                "beta",
+                json!({"Name": {"name": "other", "output": "B"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+        ]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success(), "static fake cannot complete the moves");
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("output: \"D\"")),
+        "serial S1 did not map to connector D: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|action| action.contains("output: \"C\"")),
+        "serial S2 did not map to connector C: {actions:?}"
+    );
+}
+
+#[test]
+fn scale_changed_logical_viewport_adapts_floating_geometry() {
+    let dir = tmpdir("scale-viewport");
+    let mut live = fake();
+    live.outputs = HashMap::from([(
+        "eDP-1".to_string(),
+        output_scaled("eDP-1", "Fake", "Panel", None, 1280, 720, 1.5),
+    )]);
+    live.workspaces = vec![workspace(1, 1, "main")];
+    live.windows = Mutex::new(vec![floating_window(7, "kitty", "term", 1, 880.0, 453.0, 400, 267)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Floating": {"x": 1500.0, "y": 700.0, "width": 600, "height": 400}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("layout verified:"));
+    let actions = state.actions.lock().unwrap();
+    assert!(
+        actions.iter().any(|action| action.contains("SetFixed(400)")),
+        "scale/viewport adaptation missing: {actions:?}"
+    );
+}
+
+#[test]
+fn tray_or_single_instance_spawn_without_window_is_reported() {
+    let dir = tmpdir("tray-single-instance");
+    let mut live = fake();
+    live.windows = Mutex::new(vec![window(70, "tray-app", "tray", 1, 1, 1, 400, 300)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("spawn-app"),
+            "spawn",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("no window appeared"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("id: Some(70)")),
+        "pre-existing tray window was touched"
+    );
+}
+
+#[test]
+fn handled_move_without_state_change_is_not_success() {
+    let dir = tmpdir("handled-no-state");
+    let mut live = fake();
+    live.workspaces = vec![
+        workspace_on(1, 1, "main", "eDP-1"),
+        workspace_on(2, 2, "other", "eDP-1"),
+    ];
+    live.windows = Mutex::new(vec![window(7, "kitty", "term", 2, 1, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([saved_window(
+            Some("kitty"),
+            "term",
+            json!({"Name": {"name": "main", "output": "eDP-1"}}),
+            json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+        )]),
+    );
+
+    let out = run_restore(&dir, &socket, &snapshot, &["--timeout", "0", "--no-hooks"]);
+    assert!(!out.status.success(), "Handled without state change must fail");
+    assert!(
+        text(&out.stderr).contains("expected"),
+        "missing drift report: {}",
+        text(&out.stderr)
+    );
+    assert!(
+        !text(&out.stdout).contains("layout verified:"),
+        "false success: {}",
+        text(&out.stdout)
+    );
+    assert!(
+        state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("MoveWindowToWorkspace")),
+        "workspace move was not attempted"
     );
 }
