@@ -1372,7 +1372,20 @@ fn spawn_command(state: &WinState, allow_saved_commands: bool) -> Result<Option<
         // falls back to the locally installed .desktop entry.
         let argv = match desktop::find_exec(app_id) {
             Ok(Some(argv)) => argv,
-            Ok(None) => vec![app_id.clone()],
+            Ok(None) => {
+                // Matching normalizes toolkit role suffixes; try the same alias before
+                // falling back to the bare app id. A broken exact entry stays an error.
+                let normalized = normalize_app_id(app_id);
+                if normalized.as_str() != app_id.as_str() {
+                    match desktop::find_exec(&normalized) {
+                        Ok(Some(argv)) => argv,
+                        Ok(None) => vec![app_id.clone()],
+                        Err(err) => return Err(anyhow!("{err}")),
+                    }
+                } else {
+                    vec![app_id.clone()]
+                }
+            }
             Err(err) => return Err(anyhow!("{err}")),
         };
         // A saved cwd belongs to the saved process, not to the desktop entry.

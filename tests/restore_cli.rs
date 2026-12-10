@@ -1618,6 +1618,135 @@ fn desktop_duplicate_id_uses_xdg_data_home_first() {
 }
 
 #[test]
+fn cold_start_chromium_browser_alias_uses_desktop_exec_without_touching_foreign() {
+    let dir = tmpdir("chromium-browser-alias");
+    let user_data = dir.join("user");
+    let system_data = dir.join("system");
+    write_desktop(
+        &user_data,
+        "chromium",
+        "[Desktop Entry]\nName=Chromium\nExec=/bin/echo CHROMIUM_MARKER\n",
+    );
+    let mut live = fake();
+    live.workspaces = vec![workspace(1, 1, "main"), workspace(2, 2, "other")];
+    live.windows = Mutex::new(vec![
+        window(11, "dev.conduit", "Conduit", 1, 1, 1, 800, 600),
+        window(99, "foreign-app", "foreign", 2, 1, 1, 700, 500),
+    ]);
+    live.spawn_windows = Mutex::new(vec![window(42, "chromium", "chromium", 1, 2, 1, 800, 600)]);
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(
+        &dir,
+        json!([
+            saved_window(
+                Some("dev.conduit"),
+                "Conduit",
+                json!({"Name": {"name": "main", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 1, "tile": 1, "width": 800, "height": 600}}),
+            ),
+            saved_window(
+                Some("chromium-browser"),
+                "chromium",
+                json!({"Name": {"name": "main", "output": "eDP-1"}}),
+                json!({"Tiled": {"col": 2, "tile": 1, "width": 800, "height": 600}}),
+            ),
+        ]),
+    );
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "2", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("XDG_DATA_DIRS", system_data.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("layout verified: 2 window(s)"),
+        "stdout: {}",
+        text(&out.stdout)
+    );
+    let actions = state.actions.lock().unwrap();
+    let spawn = actions
+        .iter()
+        .find(|action| action.contains("SpawnSh"))
+        .expect("chromium was not spawned");
+    assert!(
+        spawn.contains("CHROMIUM_MARKER"),
+        "spawn did not use the chromium.desktop alias: {spawn}"
+    );
+    assert!(
+        !spawn.contains("chromium-browser"),
+        "spawn used the unavailable bare app id: {spawn}"
+    );
+    assert!(
+        !actions.iter().any(|action| action.contains("id: Some(99)")),
+        "foreign window was touched: {actions:?}"
+    );
+}
+
+#[test]
+fn exact_desktop_id_error_is_not_bypassed_by_alias() {
+    let dir = tmpdir("chromium-browser-bad-exact");
+    let user_data = dir.join("user");
+    let system_data = dir.join("system");
+    write_desktop(
+        &user_data,
+        "chromium-browser",
+        "[Desktop Entry]\nName=Broken Chromium\nExec=/bin/echo BROKEN %z\n",
+    );
+    write_desktop(
+        &user_data,
+        "chromium",
+        "[Desktop Entry]\nName=Chromium Alias\nExec=/bin/echo ALIAS_MARKER\n",
+    );
+    let mut live = fake();
+    live.windows = Mutex::new(Vec::new());
+    let (socket, state) = start_fake_shared(&dir, live);
+    let snapshot = write_snapshot(&dir, json!([saved_tiled(
+        "chromium-browser",
+        "chromium",
+        1,
+        1,
+        800,
+        600
+    )]));
+
+    let out = run_restore_env(
+        &dir,
+        &socket,
+        &snapshot,
+        &["--timeout", "0", "--no-hooks", "--allow-saved-commands"],
+        &[
+            ("XDG_DATA_HOME", user_data.to_str().unwrap()),
+            ("XDG_DATA_DIRS", system_data.to_str().unwrap()),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("unsupported Exec field code %z"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("ALIAS_MARKER"),
+        "invalid exact entry was bypassed by alias: {stderr}"
+    );
+    assert!(
+        !state
+            .actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action.contains("SpawnSh")),
+        "invalid exact desktop entry still spawned"
+    );
+}
+
+#[test]
 fn flatpak_desktop_in_xdg_data_dirs_is_used() {
     let dir = tmpdir("desktop-flatpak");
     let flatpak_share = dir.join("flatpak/share");
