@@ -2,6 +2,10 @@
 
 Welcome to Beads! This repository uses **Beads** for issue tracking - a modern, AI-native tool designed to live directly in your codebase alongside your code.
 
+**This project uses Beads in local-only mode.** Issue data stays in the local
+Dolt database. Do not configure a Dolt remote, do not run `bd dolt push` or
+`bd dolt pull`, and do not sync Dolt data with GitHub or any Git origin.
+
 ## What is Beads?
 
 Beads is issue tracking that lives in your repo, making it perfect for AI coding agents and developers who want their issues close to their code. No web UI required - everything works through the CLI and integrates seamlessly with git.
@@ -26,9 +30,10 @@ bd show <issue-id>
 bd update <issue-id> --claim
 bd update <issue-id> --status done
 
-# Sync with Dolt remote
-bd dolt push
+# Local-only: do not push Dolt data to a remote
 ```
+
+This repository does not use `bd dolt push` or a Dolt remote.
 
 ### Working with Issues
 
@@ -36,7 +41,7 @@ Issues in Beads are:
 - **Git-native**: Stored in Dolt database with version control and branching
 - **AI-friendly**: CLI-first design works perfectly with AI coding agents
 - **Branch-aware**: Issues can follow your branch workflow
-- **Sync-ready**: Uses Dolt remotes for backup and team sharing
+- **Local-only**: issue data stays on this machine; Dolt remotes are not used
 
 ## Why Beads?
 
@@ -47,11 +52,11 @@ Issues in Beads are:
 
 🚀 **Developer Focused**
 - Issues live in your repo, right next to your code
-- Works offline, syncs when you push
+- Works offline; does not sync to a remote
 - Fast, lightweight, and stays out of your way
 
 🔧 **Git Integration**
-- Dolt-native sync via bd dolt push / bd dolt pull
+- Dolt-native local history; remote sync is disabled for this repository
 - Branch-aware issue tracking
 - Dolt-native three-way merge resolution
 

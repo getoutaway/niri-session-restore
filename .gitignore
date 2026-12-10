@@ -14,3 +14,7 @@ __pycache__/
 session.json
 session.json.tmp
 hooks.log
+
+# Local Beads/agent runtime data (never commit)
+.sqlhistory
+.beads/dolt-backup*.json
