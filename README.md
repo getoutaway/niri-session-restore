@@ -251,6 +251,11 @@ Rust/Python tests, and a release build with locked dependencies. Pattern scannin
 misses binary files and unusual personal data, so also review Git history for
 secrets.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build/test checks and
+[SECURITY.md](SECURITY.md) for vulnerability reporting.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
