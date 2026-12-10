@@ -148,8 +148,14 @@ cargo build --release --locked &&
 cp -p "$BIN_DIR/niri-session-restore" "$BIN_DIR/niri-session-restore.previous" &&
 install -m755 target/release/niri-session-restore "$BIN_DIR/.niri-session-restore.new" &&
 mv -f "$BIN_DIR/.niri-session-restore.new" "$BIN_DIR/niri-session-restore" &&
-"$BIN_DIR/niri-session-restore" --version
+"$BIN_DIR/niri-session-restore" --version &&
+cmp "$BIN_DIR/niri-session-restore" target/release/niri-session-restore
 ```
+
+`cmp` exits successfully only when the installed binary matches the build from
+this checkout. Use `git rev-parse --short HEAD` to identify the source commit;
+`--version` reports the package version and may stay the same across `main`
+commits.
 
 To roll back:
 
