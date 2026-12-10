@@ -250,3 +250,7 @@ The reproducible two-output test is documented in
 Rust/Python tests, and a release build with locked dependencies. Pattern scanning
 misses binary files and unusual personal data, so also review Git history for
 secrets.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
